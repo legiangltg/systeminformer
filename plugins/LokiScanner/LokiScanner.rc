@@ -1,0 +1,203 @@
+// Microsoft Visual C++ generated resource script.
+//
+
+#include "resource.h"
+
+#define APSTUDIO_READONLY_SYMBOLS
+/////////////////////////////////////////////////////////////////////////////
+//
+// Generated from the TEXTINCLUDE 2 resource.
+//
+#include "winres.h"
+/////////////////////////////////////////////////////////////////////////////
+#undef APSTUDIO_READONLY_SYMBOLS
+
+/////////////////////////////////////////////////////////////////////////////
+// English (United States) resources
+
+#if !defined(AFX_RESOURCE_DLL) || defined(AFX_TARG_ENU)
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+#ifdef APSTUDIO_INVOKED
+/////////////////////////////////////////////////////////////////////////////
+//
+// TEXTINCLUDE
+//
+
+1 TEXTINCLUDE
+BEGIN
+    "resource.h\0"
+END
+
+2 TEXTINCLUDE
+BEGIN
+    "#include ""winres.h""\r\n"
+    "\0"
+END
+
+3 TEXTINCLUDE
+BEGIN
+    "\r\n"
+    "\0"
+END
+
+#endif    // APSTUDIO_INVOKED
+
+
+/////////////////////////////////////////////////////////////////////////////
+//
+// Dialog
+//
+
+IDD_LOKISCANNER DIALOGEX 0, 0, 680, 382
+STYLE DS_SETFONT | DS_FIXEDSYS | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_POPUP | WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
+CAPTION "Loki Process, Memory & Threat Scanner"
+FONT 8, "MS Shell Dlg", 400, 0, 0x1
+BEGIN
+    LTEXT           "Loki: (not configured)",IDC_LOKI_PATH_LABEL,7,7,315,10,SS_PATHELLIPSIS
+    LTEXT           "",IDC_ADMIN_WARNING,7,18,315,10
+    PUSHBUTTON      "Timeline...",IDC_OPEN_TIMELINE,326,7,50,14
+    PUSHBUTTON      "Autoruns...",IDC_OPEN_PERSISTENCE,379,7,52,14
+    PUSHBUTTON      "Net Intel...",IDC_OPEN_NETINTEL,434,7,52,14
+    PUSHBUTTON      "Anomalies",IDC_CHECK_ANOMALIES,489,7,50,14
+    PUSHBUTTON      "Upd Sigs",IDC_UPDATE_SIGS,542,7,46,14
+    PUSHBUTTON      "Scan Now",IDC_SCAN_BUTTON,591,7,46,14
+    PUSHBUTTON      "Stop",IDC_STOP_BUTTON,640,7,33,14
+    CONTROL         "Alerts only",IDC_FILTER_ALERTS_ONLY,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,7,32,52,10
+    CONTROL         "Hide PE:0 shc",IDC_FILTER_HIDE_SHC_ONLY,
+                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,62,32,64,10
+    CONTROL         "Hide signed",IDC_FILTER_HIDE_SIGNED,
+                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,129,32,56,10
+    CONTROL         "Live anomalies",IDC_FILTER_INCLUDE_ANOMALIES,
+                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,188,32,68,10
+    EDITTEXT        IDC_FILTER_TEXT,260,30,413,13,ES_AUTOHSCROLL
+    CONTROL         "",IDC_FINDINGS_LIST,"SysListView32",LVS_REPORT | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP,7,47,666,184
+    EDITTEXT        IDC_DETAIL_EDIT,7,235,666,64,ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL
+    PUSHBUTTON      "Go to Process",IDC_GOTO_PROCESS,7,304,64,14
+    PUSHBUTTON      "Properties",IDC_PROPERTIES_BUTTON,74,304,48,14
+    PUSHBUTTON      "Open Loc",IDC_OPEN_LOCATION,125,304,50,14
+    PUSHBUTTON      "VirusTotal",IDC_CHECK_VT,178,304,48,14
+    PUSHBUTTON      "Isolate Net",IDC_ISOLATE_NET,229,304,54,14
+    PUSHBUTTON      "Suspend",IDC_SUSPEND_PROCESS,286,304,48,14
+    PUSHBUTTON      "Kill",IDC_KILL_PROCESS,337,304,38,14
+    PUSHBUTTON      "Kill Tree",IDC_KILL_TREE,378,304,48,14
+    PUSHBUTTON      "Report...",IDC_EXPORT_REPORT,429,304,52,14
+    PUSHBUTTON      "+ Scan Dir",IDC_ADD_SCAN_FOLDER,7,323,60,14
+    PUSHBUTTON      "+ Exclude",IDC_ADD_EXCLUDE_FOLDER,71,323,58,14
+    PUSHBUTTON      "Export CSV...",IDC_EXPORT_BUTTON,484,323,56,14
+    PUSHBUTTON      "Clear",IDC_CLEAR_BUTTON,543,323,38,14
+    PUSHBUTTON      "Options...",IDC_OPTIONS_BUTTON,584,323,46,14
+    DEFPUSHBUTTON   "Close",IDOK,633,323,40,14
+    LTEXT           "Ready. Click Scan Now to scan all running processes with Loki.",IDC_STATUS_TEXT,7,344,666,30,SS_ENDELLIPSIS
+END
+
+IDD_LOKIOPTIONS DIALOGEX 0, 0, 352, 430
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU
+CAPTION "Loki Scanner"
+FONT 8, "MS Shell Dlg", 400, 0, 0x1
+BEGIN
+    GROUPBOX        "Loki executable",IDC_OPT_LOKI_GROUP,7,7,338,52
+    LTEXT           "loki.exe path:",IDC_OPT_LOKI_PATH_LABEL,14,20,54,8
+    EDITTEXT        IDC_OPT_LOKI_PATH,70,18,210,14,ES_AUTOHSCROLL
+    PUSHBUTTON      "Browse...",IDC_OPT_LOKI_BROWSE,285,18,52,14
+    LTEXT           "PE-Sieve:",IDC_OPT_PESIEVE_LABEL,14,39,40,8
+    COMBOBOX        IDC_OPT_PESIEVE_MODE,56,37,160,64,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    CONTROL         "Intense mode (--intense)",IDC_OPT_INTENSE,"Button",
+                    BS_AUTOCHECKBOX | WS_TABSTOP,224,39,112,10
+    LTEXT           "Max working set (MB):",IDC_OPT_MAX_WS_LABEL,14,65,82,8
+    EDITTEXT        IDC_OPT_MAX_WORKINGSET,98,63,46,12,ES_AUTOHSCROLL | ES_NUMBER
+    CONTROL         "Highlight flagged processes",IDC_OPT_HIGHLIGHT_PROCS,
+                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,156,65,170,10
+    CONTROL         "Show popup alert on warnings/alerts",IDC_OPT_POPUP_ALERTS,
+                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,14,79,165,10
+    CONTROL         "Show parent processes on filter",IDC_OPT_SHOW_PARENTS,
+                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,184,79,158,10
+    CONTROL         "Enable Process & Net Timeline",IDC_OPT_TIMELINE_ENABLED,
+                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,14,93,165,10
+    CONTROL         "Enable live Anomaly detector",IDC_OPT_ANOMALY_ENABLED,
+                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,184,93,158,10
+    CONTROL         "Check Private RWX injection",IDC_OPT_ANOMALY_RWX,
+                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,14,107,165,10
+    CONTROL         "Lookup GeoIP in Network tab",IDC_OPT_GEOIP_ENABLED,
+                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,184,107,158,10
+    LTEXT           "Language:",IDC_OPT_LANG_LABEL,14,124,104,8
+    COMBOBOX        IDC_OPT_LANGUAGE,120,122,120,54,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "VirusTotal API Key (optional):",IDC_OPT_VT_KEY_LABEL,14,141,104,8
+    EDITTEXT        IDC_OPT_VT_KEY,120,139,218,12,ES_AUTOHSCROLL | ES_PASSWORD
+    LTEXT           "AbuseIPDB API Key (optional):",IDC_OPT_ABUSE_KEY_LABEL,14,157,104,8
+    EDITTEXT        IDC_OPT_ABUSE_KEY,120,155,218,12,ES_AUTOHSCROLL | ES_PASSWORD
+    LTEXT           "Excluded processes (--excludeprocess, separated by |):",IDC_OPT_EXCLUDE_PROCS_LABEL,14,173,240,8
+    EDITTEXT        IDC_OPT_EXCLUDE_PROCS,14,183,324,13,ES_AUTOHSCROLL
+    GROUPBOX        "Additional scan folders (optional; empty = process & memory scan only)",IDC_OPT_SCAN_GROUP,7,201,338,74
+    LISTBOX         IDC_OPT_SCAN_FOLDERS,14,213,266,54,LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP
+    PUSHBUTTON      "Add Folder...",IDC_OPT_SCAN_ADD,285,213,52,14
+    PUSHBUTTON      "Remove",IDC_OPT_SCAN_REMOVE,285,231,52,14
+    GROUPBOX        "Excluded folders / regex patterns (synced to Loki config\\excludes.cfg)",IDC_OPT_EXCLUDE_GROUP,7,279,338,144
+    LISTBOX         IDC_OPT_EXCLUDE_FOLDERS,14,291,266,102,LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP
+    PUSHBUTTON      "Add Folder...",IDC_OPT_EXCLUDE_ADD,285,291,52,14
+    PUSHBUTTON      "Remove",IDC_OPT_EXCLUDE_REMOVE,285,309,52,14
+    EDITTEXT        IDC_OPT_EXCLUDE_TEXT,14,399,266,14,ES_AUTOHSCROLL
+    PUSHBUTTON      "Add Pattern",IDC_OPT_EXCLUDE_ADDPATTERN,285,399,52,14
+END
+
+IDD_LOKITIMELINE DIALOGEX 0, 0, 620, 340
+STYLE DS_SETFONT | DS_FIXEDSYS | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_POPUP | WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
+CAPTION "Loki Scanner - Process & Network Activity Timeline"
+FONT 8, "MS Shell Dlg", 400, 0, 0x1
+BEGIN
+    COMBOBOX        IDC_TL_TYPE_COMBO,7,7,108,80,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    EDITTEXT        IDC_TL_FILTER_TEXT,120,7,330,13,ES_AUTOHSCROLL
+    PUSHBUTTON      "Pause",IDC_TL_PAUSE,456,7,48,14
+    PUSHBUTTON      "Refresh",IDC_TL_REFRESH,508,7,50,14
+    PUSHBUTTON      "Clear",IDC_TL_CLEAR,562,7,51,14
+    CONTROL         "",IDC_TL_LIST,"SysListView32",LVS_REPORT | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP,7,26,606,216
+    EDITTEXT        IDC_TL_DETAIL,7,246,606,46,ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL
+    PUSHBUTTON      "Go to Process",IDC_TL_GOTO,7,298,64,14
+    PUSHBUTTON      "Open Location",IDC_TL_OPEN_LOC,75,298,64,14
+    PUSHBUTTON      "Scan Target Dir",IDC_TL_SCAN_LOKI,143,298,68,14
+    PUSHBUTTON      "Export CSV...",IDC_TL_EXPORT,500,298,58,14
+    DEFPUSHBUTTON   "Close",IDOK,562,298,51,14
+    LTEXT           "Recording Process Start/Exit and Network events...",IDC_TL_STATUS,7,318,606,15,SS_ENDELLIPSIS
+END
+
+IDD_LOKIPERSISTENCE DIALOGEX 0, 0, 640, 350
+STYLE DS_SETFONT | DS_FIXEDSYS | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_POPUP | WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
+CAPTION "Loki Scanner - Persistence & Autoruns Inspector"
+FONT 8, "MS Shell Dlg", 400, 0, 0x1
+BEGIN
+    COMBOBOX        IDC_PER_CATEGORY_COMBO,7,7,114,96,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    CONTROL         "Hide Microsoft signed",IDC_PER_HIDE_SIGNED_MS,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,126,9,86,10
+    EDITTEXT        IDC_PER_FILTER_TEXT,216,7,352,13,ES_AUTOHSCROLL
+    PUSHBUTTON      "Refresh",IDC_PER_REFRESH,574,7,59,14
+    CONTROL         "",IDC_PER_LIST,"SysListView32",LVS_REPORT | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP,7,26,626,220
+    EDITTEXT        IDC_PER_DETAIL,7,250,626,50,ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL
+    PUSHBUTTON      "Open Location",IDC_PER_OPEN_LOC,7,306,62,14
+    PUSHBUTTON      "RegEdit",IDC_PER_REGEDIT,73,306,46,14
+    PUSHBUTTON      "VirusTotal",IDC_PER_CHECK_VT,123,306,52,14
+    PUSHBUTTON      "+ Scan Folder",IDC_PER_SCAN_LOKI,179,306,64,14
+    PUSHBUTTON      "Delete Entry...",IDC_PER_DISABLE_DELETE,247,306,66,14
+    PUSHBUTTON      "Export CSV...",IDC_PER_EXPORT,520,306,58,14
+    DEFPUSHBUTTON   "Close",IDOK,582,306,51,14
+    LTEXT           "Ready.",IDC_PER_STATUS,7,326,626,16,SS_ENDELLIPSIS
+END
+
+IDD_LOKINETINTEL DIALOGEX 0, 0, 580, 320
+STYLE DS_SETFONT | DS_FIXEDSYS | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_POPUP | WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
+CAPTION "Loki Scanner - Network GeoIP & Threat Intelligence"
+FONT 8, "MS Shell Dlg", 400, 0, 0x1
+BEGIN
+    LTEXT           "Remote IP:",IDC_NI_IP_LABEL,7,9,40,8
+    EDITTEXT        IDC_NI_IP_EDIT,49,7,140,13,ES_AUTOHSCROLL
+    PUSHBUTTON      "Lookup Intel",IDC_NI_LOOKUP,194,7,58,14
+    PUSHBUTTON      "VirusTotal IP",IDC_NI_CHECK_VT_WEB,256,7,58,14
+    PUSHBUTTON      "AbuseIPDB",IDC_NI_CHECK_ABUSE_WEB,318,7,54,14
+    PUSHBUTTON      "Block IP Firewall",IDC_NI_BLOCK_IP,376,7,74,14
+    PUSHBUTTON      "Refresh Active",IDC_NI_REFRESH_CONNS,507,7,66,14
+    CONTROL         "",IDC_NI_LIST,"SysListView32",LVS_REPORT | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP,7,26,566,174
+    EDITTEXT        IDC_NI_DETAIL,7,205,566,86,ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL
+    LTEXT           "Select a connection below or enter a public IP to inspect GeoIP/ASN/VirusTotal/AbuseIPDB.",IDC_NI_STATUS,7,298,500,15,SS_ENDELLIPSIS
+    DEFPUSHBUTTON   "Close",IDOK,522,297,51,14
+END
+
+#endif    // English (United States) resources
+/////////////////////////////////////////////////////////////////////////////

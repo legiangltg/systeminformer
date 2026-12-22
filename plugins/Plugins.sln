@@ -1,4 +1,4 @@
-﻿
+
 Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
 VisualStudioVersion = 17.10.35122.118
@@ -33,6 +33,8 @@ EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "UserNotes", "UserNotes\UserNotes.vcxproj", "{7C38D0AA-572C-4D75-8E4E-D68AF3C051AF}"
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "HardwareDevices", "HardwareDevices\HardwareDevices.vcxproj", "{5F0D72C4-8319-4B61-9E13-6084B680EB90}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "LokiScanner", "LokiScanner\LokiScanner.vcxproj", "{D4E2F1A0-7B3C-4E91-9A2D-8F6C3E1B5D47}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -188,6 +190,18 @@ Global
 		{5F0D72C4-8319-4B61-9E13-6084B680EB90}.Release|Win32.Build.0 = Release|Win32
 		{5F0D72C4-8319-4B61-9E13-6084B680EB90}.Release|x64.ActiveCfg = Release|x64
 		{5F0D72C4-8319-4B61-9E13-6084B680EB90}.Release|x64.Build.0 = Release|x64
+		{D4E2F1A0-7B3C-4E91-9A2D-8F6C3E1B5D47}.Debug|ARM64.ActiveCfg = Debug|ARM64
+		{D4E2F1A0-7B3C-4E91-9A2D-8F6C3E1B5D47}.Debug|ARM64.Build.0 = Debug|ARM64
+		{D4E2F1A0-7B3C-4E91-9A2D-8F6C3E1B5D47}.Debug|Win32.ActiveCfg = Debug|Win32
+		{D4E2F1A0-7B3C-4E91-9A2D-8F6C3E1B5D47}.Debug|Win32.Build.0 = Debug|Win32
+		{D4E2F1A0-7B3C-4E91-9A2D-8F6C3E1B5D47}.Debug|x64.ActiveCfg = Debug|x64
+		{D4E2F1A0-7B3C-4E91-9A2D-8F6C3E1B5D47}.Debug|x64.Build.0 = Debug|x64
+		{D4E2F1A0-7B3C-4E91-9A2D-8F6C3E1B5D47}.Release|ARM64.ActiveCfg = Release|ARM64
+		{D4E2F1A0-7B3C-4E91-9A2D-8F6C3E1B5D47}.Release|ARM64.Build.0 = Release|ARM64
+		{D4E2F1A0-7B3C-4E91-9A2D-8F6C3E1B5D47}.Release|Win32.ActiveCfg = Release|Win32
+		{D4E2F1A0-7B3C-4E91-9A2D-8F6C3E1B5D47}.Release|Win32.Build.0 = Release|Win32
+		{D4E2F1A0-7B3C-4E91-9A2D-8F6C3E1B5D47}.Release|x64.ActiveCfg = Release|x64
+		{D4E2F1A0-7B3C-4E91-9A2D-8F6C3E1B5D47}.Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
