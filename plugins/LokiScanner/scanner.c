@@ -942,6 +942,18 @@ static VOID LokipProcessOutputLine(
 
         LokiNotifyScanStateChanged();
 
+        if (severity == LokiSeverityAlert)
+        {
+            LokiSendExternalAlert(
+                LokiSeverityAlert,
+                L"LokiScan",
+                finding->ProcessId,
+                finding->ProcessName ? finding->ProcessName->Buffer : NULL,
+                finding->RuleSummary ? finding->RuleSummary->Buffer : NULL,
+                finding->Details ? finding->Details->Buffer : NULL
+                );
+        }
+
         if (notifyWindowHandle)
             PostMessage(notifyWindowHandle, WM_LOKI_SCAN_FINDING, 0, 0);
     }
@@ -1012,7 +1024,11 @@ static NTSTATUS LokipRunSingleCommand(
         NULL,
         PhGetString(currentDir),
         &startupInfo,
+#ifdef PH_CREATE_PROCESS_NO_WINDOW
         PH_CREATE_PROCESS_INHERIT_HANDLES | PH_CREATE_PROCESS_NO_WINDOW,
+#else
+        PH_CREATE_PROCESS_INHERIT_HANDLES,
+#endif
         NULL,
         NULL,
         &processHandle,
@@ -1269,6 +1285,80 @@ static NTSTATUS NTAPI LokipScanThreadStart(
 }
 
 _Function_class_(USER_THREAD_START_ROUTINE)
+static NTSTATUS NTAPI LokipSingleTargetScanThreadStart(
+    _In_ PVOID Parameter
+    )
+{
+    PPH_STRING targetPath = (PPH_STRING)Parameter;
+    PPH_STRING lokiPath;
+    PPH_STRING baseArgs;
+    PPH_STRING targetDir = NULL;
+    PPH_STRING cmdLine;
+    NTSTATUS status;
+    BOOLEAN stopped;
+    ULONG alerts;
+    ULONG warnings;
+    HWND activeDialog;
+
+    lokiPath = PhGetStringSetting(SETTING_NAME_LOKI_PATH);
+    if (!LokiIsPathValid(lokiPath))
+    {
+        PhClearReference(&lokiPath);
+        PhDereferenceObject(targetPath);
+        PhAcquireQueuedLockExclusive(&LokiLock);
+        LokiScanRunning = FALSE;
+        PhMoveReference(&LokiStatusText, PhCreateString(L"Loki executable path is not valid."));
+        PhReleaseQueuedLockExclusive(&LokiLock);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    LokipSyncExcludesConfig(lokiPath);
+    baseArgs = LokipBuildBaseArgs(lokiPath);
+
+    if (PhDoesFileExistWin32(targetPath->Buffer))
+    {
+        DWORD attrs = GetFileAttributesW(targetPath->Buffer);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY))
+            targetDir = PhReferenceObject(targetPath);
+        else
+            targetDir = PhGetBaseDirectory(targetPath);
+    }
+
+    if (PhIsNullOrEmptyString(targetDir))
+        targetDir = PhReferenceObject(targetPath);
+
+    cmdLine = PhFormatString(L"%s --noprocscan -p \"%s\"", baseArgs->Buffer, targetDir->Buffer);
+    status = LokipRunSingleCommand(lokiPath, cmdLine, TRUE);
+
+    PhDereferenceObject(cmdLine);
+    PhDereferenceObject(targetDir);
+    PhDereferenceObject(baseArgs);
+    PhDereferenceObject(lokiPath);
+    PhDereferenceObject(targetPath);
+
+    PhAcquireQueuedLockExclusive(&LokiLock);
+    stopped = LokiStopRequested;
+    LokiScanRunning = FALSE;
+    LokiStopRequested = FALSE;
+    alerts = LokiAlertCount;
+    warnings = LokiWarningCount;
+    activeDialog = LokiNotifyDialogHandle;
+    if (!NT_SUCCESS(status))
+        PhMoveReference(&LokiStatusText, PhFormatString(L"Failed to launch Loki target scan (0x%08lX).", status));
+    else if (stopped)
+        PhMoveReference(&LokiStatusText, PhFormatString(L"Target scan stopped. (%lu alerts, %lu warnings)", alerts, warnings));
+    else
+        PhMoveReference(&LokiStatusText, PhFormatString(L"Target scan completed: %lu alert(s), %lu warning(s).", alerts, warnings));
+    PhReleaseQueuedLockExclusive(&LokiLock);
+
+    LokiNotifyScanStateChanged();
+    if (activeDialog)
+        PostMessage(activeDialog, WM_LOKI_SCAN_FINISHED, (WPARAM)alerts, (LPARAM)warnings);
+
+    return STATUS_SUCCESS;
+}
+
+_Function_class_(USER_THREAD_START_ROUTINE)
 static NTSTATUS NTAPI LokipUpdateThreadStart(
     _In_ PVOID Parameter
     )
@@ -1397,6 +1487,79 @@ BOOLEAN LokiStartScan(
         if (ErrorMessage)
             *ErrorMessage = PhCreateString(L"Unable to create the scanner background thread.");
 
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+BOOLEAN LokiStartSingleTargetScan(
+    _In_opt_ HWND NotifyWindowHandle,
+    _In_ PCWSTR TargetPath,
+    _Out_opt_ PPH_STRING *ErrorMessage
+    )
+{
+    PPH_STRING lokiPath;
+    HANDLE oldThread = NULL;
+    PPH_STRING targetCopy;
+
+    if (ErrorMessage)
+        *ErrorMessage = NULL;
+
+    if (!TargetPath || !TargetPath[0])
+    {
+        if (ErrorMessage)
+            *ErrorMessage = PhCreateString(L"Target path is empty.");
+        return FALSE;
+    }
+
+    lokiPath = PhGetStringSetting(SETTING_NAME_LOKI_PATH);
+    if (!LokiIsPathValid(lokiPath))
+    {
+        PhClearReference(&lokiPath);
+        if (ErrorMessage)
+            *ErrorMessage = PhCreateString(L"Loki executable (loki.exe) path is not configured or does not exist. Configure it in Options.");
+        return FALSE;
+    }
+    PhClearReference(&lokiPath);
+
+    PhAcquireQueuedLockExclusive(&LokiLock);
+    if (LokiScanRunning)
+    {
+        PhReleaseQueuedLockExclusive(&LokiLock);
+        if (ErrorMessage)
+            *ErrorMessage = PhCreateString(L"A Loki scan or update is already in progress.");
+        return FALSE;
+    }
+
+    if (LokiScanThreadHandle)
+    {
+        oldThread = LokiScanThreadHandle;
+        LokiScanThreadHandle = NULL;
+    }
+
+    LokiStopRequested = FALSE;
+    LokiScanRunning = TRUE;
+    if (NotifyWindowHandle)
+        LokiNotifyDialogHandle = NotifyWindowHandle;
+
+    PhMoveReference(&LokiStatusText, PhFormatString(L"Scanning target folder: %s...", TargetPath));
+    PhReleaseQueuedLockExclusive(&LokiLock);
+
+    if (oldThread)
+    {
+        NtWaitForSingleObject(oldThread, FALSE, NULL);
+        NtClose(oldThread);
+    }
+
+    targetCopy = PhCreateString(TargetPath);
+    if (!NT_SUCCESS(PhCreateThreadEx(&LokiScanThreadHandle, LokipSingleTargetScanThreadStart, targetCopy)))
+    {
+        PhDereferenceObject(targetCopy);
+        PhAcquireQueuedLockExclusive(&LokiLock);
+        LokiScanRunning = FALSE;
+        PhMoveReference(&LokiStatusText, PhCreateString(L"Failed to create target scan thread."));
+        PhReleaseQueuedLockExclusive(&LokiLock);
         return FALSE;
     }
 
@@ -1828,7 +1991,7 @@ NTSTATUS LokiComputeFileSha256(
         NULL
         )) && isb.Information > 0)
     {
-        status = PhUpdateHash(&hashContext, buffer, (SIZE_T)isb.Information);
+        status = PhUpdateHash(&hashContext, buffer, (ULONG)isb.Information);
         if (!NT_SUCCESS(status))
             break;
     }
@@ -1848,4 +2011,173 @@ NTSTATUS LokiComputeFileSha256(
 
     *Sha256Hex = PhBufferToHexString(digest, sizeof(digest));
     return STATUS_SUCCESS;
+}
+
+typedef struct _LOKI_LIVE_ALERT_SEEN
+{
+    HANDLE ProcessId;
+    LARGE_INTEGER CreateTime;
+} LOKI_LIVE_ALERT_SEEN, *PLOKI_LIVE_ALERT_SEEN;
+
+static PH_QUEUED_LOCK LokiSchedulerLock = PH_QUEUED_LOCK_INIT;
+static ULONG64 LokiLastScheduledScanTick = 0;
+static PPH_LIST LokiLiveAlertSeenList = NULL;
+
+static BOOLEAN LokipIsCriticalServerProcessName(
+    _In_opt_ PPH_STRING ProcName
+    )
+{
+    static CONST PCWSTR protectedNames[] =
+    {
+        L"System", L"Registry", L"smss.exe", L"csrss.exe", L"wininit.exe",
+        L"services.exe", L"lsass.exe", L"winlogon.exe", L"svchost.exe",
+        L"explorer.exe", L"SystemInformer.exe", L"dwm.exe", L"MsMpEng.exe"
+    };
+
+    if (PhIsNullOrEmptyString(ProcName))
+        return FALSE;
+
+    for (ULONG i = 0; i < RTL_NUMBER_OF(protectedNames); i++)
+    {
+        if (PhEqualString2(ProcName, protectedNames[i], TRUE))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+VOID LokiScannerTickScheduler(
+    VOID
+    )
+{
+    ULONG hours = PhGetIntegerSetting(SETTING_NAME_SCHEDULE_HOURS);
+    ULONG64 nowTick = NtGetTickCount64();
+    ULONG64 intervalMs;
+
+    if (hours == 0)
+    {
+        LokiLastScheduledScanTick = 0;
+        return;
+    }
+
+    if (hours > 168)
+        hours = 168;
+
+    intervalMs = (ULONG64)hours * 3600000ULL;
+
+    if (LokiLastScheduledScanTick == 0)
+    {
+        LokiLastScheduledScanTick = nowTick;
+        return;
+    }
+
+    if ((nowTick - LokiLastScheduledScanTick) >= intervalMs && !LokiIsScanRunning())
+    {
+        LokiLastScheduledScanTick = nowTick;
+        LokiStartScan(NULL, NULL);
+    }
+}
+
+VOID LokiNotifyLiveAlert(
+    _In_ LOKI_SEVERITY Severity,
+    _In_ PCWSTR SourceTag,
+    _In_opt_ HANDLE ProcessId,
+    _In_opt_ LARGE_INTEGER ProcessCreateTime,
+    _In_opt_ PCWSTR ProcessName,
+    _In_opt_ PCWSTR TargetPath,
+    _In_opt_ PCWSTR RuleSummary,
+    _In_opt_ PCWSTR Details
+    )
+{
+    BOOLEAN alreadySeen = FALSE;
+    LARGE_INTEGER createTime = ProcessCreateTime;
+
+    if (Severity < LokiSeverityAlert)
+        return;
+
+    if (ProcessId && createTime.QuadPart == 0)
+    {
+        PPH_PROCESS_ITEM p = PhReferenceProcessItem(ProcessId);
+        if (p)
+        {
+            createTime = p->CreateTime;
+            PhDereferenceObject(p);
+        }
+    }
+
+    if (ProcessId)
+    {
+        PhAcquireQueuedLockExclusive(&LokiSchedulerLock);
+        if (!LokiLiveAlertSeenList)
+            LokiLiveAlertSeenList = PhCreateList(32);
+
+        for (ULONG i = 0; i < LokiLiveAlertSeenList->Count; i++)
+        {
+            PLOKI_LIVE_ALERT_SEEN s = LokiLiveAlertSeenList->Items[i];
+            if (s->ProcessId == ProcessId && s->CreateTime.QuadPart == createTime.QuadPart)
+            {
+                alreadySeen = TRUE;
+                break;
+            }
+        }
+
+        if (!alreadySeen)
+        {
+            PLOKI_LIVE_ALERT_SEEN s = PhAllocateZero(sizeof(LOKI_LIVE_ALERT_SEEN));
+            s->ProcessId = ProcessId;
+            s->CreateTime = createTime;
+            if (LokiLiveAlertSeenList->Count >= 256)
+            {
+                PhFree(LokiLiveAlertSeenList->Items[0]);
+                PhRemoveItemList(LokiLiveAlertSeenList, 0);
+            }
+            PhAddItemList(LokiLiveAlertSeenList, s);
+        }
+        PhReleaseQueuedLockExclusive(&LokiSchedulerLock);
+
+        if (alreadySeen)
+            return;
+    }
+
+    LokiSendExternalAlert(Severity, SourceTag, ProcessId, ProcessName, RuleSummary, Details);
+
+    if (ProcessId &&
+        HandleToUlong(ProcessId) > 4 &&
+        HandleToUlong(ProcessId) != GetCurrentProcessId() &&
+        PhGetIntegerSetting(SETTING_NAME_AUTO_SUSPEND_ON_ALERT))
+    {
+        PPH_PROCESS_ITEM proc = PhReferenceProcessItem(ProcessId);
+        if (proc)
+        {
+            if (!proc->IsProtectedProcess &&
+                !(proc->VerifyResult == VrTrusted && LokipIsCriticalServerProcessName(proc->ProcessName)))
+            {
+                HANDLE hProc = NULL;
+                if (NT_SUCCESS(PhOpenProcess(&hProc, PROCESS_SUSPEND_RESUME, ProcessId)))
+                {
+                    NtSuspendProcess(hProc);
+                    NtClose(hProc);
+                }
+            }
+            PhDereferenceObject(proc);
+        }
+    }
+
+    if (PhGetIntegerSetting(SETTING_NAME_AUTO_SCAN_ON_ALERT) && !LokiIsScanRunning())
+    {
+        if (TargetPath && TargetPath[0])
+        {
+            PPH_STRING pathStr = PhCreateString(TargetPath);
+            PPH_STRING dirStr = PhGetBaseDirectory(pathStr);
+            PhDereferenceObject(pathStr);
+            if (!PhIsNullOrEmptyString(dirStr))
+            {
+                LokiStartSingleTargetScan(NULL, dirStr->Buffer, NULL);
+                PhDereferenceObject(dirStr);
+                return;
+            }
+            PhClearReference(&dirStr);
+        }
+        LokiStartScan(NULL, NULL);
+    }
 }

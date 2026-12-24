@@ -95,6 +95,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="anomaly.c" />
+    <ClCompile Include="defense.c" />
     <ClCompile Include="dialog.c" />
     <ClCompile Include="main.c" />
     <ClCompile Include="mitigation.c" />
@@ -102,6 +103,7 @@
     <ClCompile Include="options.c" />
     <ClCompile Include="persistence.c" />
     <ClCompile Include="scanner.c" />
+    <ClCompile Include="sysmon.c" />
     <ClCompile Include="timeline.c" />
   </ItemGroup>
   <ItemGroup>
@@ -111,6 +113,9 @@
   <ItemGroup>
     <ResourceCompile Include="LokiScanner.rc" />
     <ResourceCompile Include="version.rc" />
+  </ItemGroup>
+  <ItemGroup>
+    <Image Include="loki.ico" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

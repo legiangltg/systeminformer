@@ -10,6 +10,7 @@
  */
 
 #include "lokiscanner.h"
+#include <tlhelp32.h>
 
 typedef struct _LOKI_ANOMALY_ENTRY
 {
@@ -28,6 +29,15 @@ typedef struct _LOKI_ANOMALY_ENTRY
 static PH_QUEUED_LOCK LokiAnomalyLock = PH_QUEUED_LOCK_INIT;
 static PPH_LIST LokiAnomalyList = NULL;
 static ULONG64 LokiLastAnomalyTick = 0;
+static PH_QUEUED_LOCK LokiDllCacheLock = PH_QUEUED_LOCK_INIT;
+static PPH_LIST LokiDllVerifyCache = NULL;
+
+typedef struct _LOKI_DLL_VERIFY_CACHE
+{
+    PPH_STRING PathLower;
+    VERIFY_RESULT VerifyResult;
+    PPH_STRING SignerText;
+} LOKI_DLL_VERIFY_CACHE, *PLOKI_DLL_VERIFY_CACHE;
 
 static VOID LokipFreeAnomalyEntry(
     _In_ PLOKI_ANOMALY_ENTRY Entry
@@ -64,6 +74,21 @@ VOID LokiAnomalyUninitialize(
         LokiAnomalyList = NULL;
     }
     PhReleaseQueuedLockExclusive(&LokiAnomalyLock);
+
+    PhAcquireQueuedLockExclusive(&LokiDllCacheLock);
+    if (LokiDllVerifyCache)
+    {
+        for (ULONG i = 0; i < LokiDllVerifyCache->Count; i++)
+        {
+            PLOKI_DLL_VERIFY_CACHE c = LokiDllVerifyCache->Items[i];
+            PhClearReference(&c->PathLower);
+            PhClearReference(&c->SignerText);
+            PhFree(c);
+        }
+        PhDereferenceObject(LokiDllVerifyCache);
+        LokiDllVerifyCache = NULL;
+    }
+    PhReleaseQueuedLockExclusive(&LokiDllCacheLock);
 }
 
 static BOOLEAN LokipContainsIgnoreCase(
@@ -213,6 +238,137 @@ static ULONG LokipCountPrivateRwxRegions(
     return count;
 }
 
+static VERIFY_RESULT LokipVerifyDllCached(
+    _In_ PCWSTR DllPath,
+    _Out_opt_ PPH_STRING *SignerOut
+    )
+{
+    PPH_STRING lower = PhCreateString(DllPath);
+    VERIFY_RESULT res = VrUnknown;
+    PPH_STRING signer = NULL;
+    BOOLEAN found = FALSE;
+
+    _wcslwr(lower->Buffer);
+    PhAcquireQueuedLockShared(&LokiDllCacheLock);
+    if (LokiDllVerifyCache)
+    {
+        for (ULONG i = 0; i < LokiDllVerifyCache->Count; i++)
+        {
+            PLOKI_DLL_VERIFY_CACHE c = LokiDllVerifyCache->Items[i];
+            if (PhEqualString(c->PathLower, lower, FALSE))
+            {
+                res = c->VerifyResult;
+                if (c->SignerText)
+                    signer = PhReferenceObject(c->SignerText);
+                found = TRUE;
+                break;
+            }
+        }
+    }
+    PhReleaseQueuedLockShared(&LokiDllCacheLock);
+
+    if (!found)
+    {
+        PPH_STRING s = NULL;
+        res = PhVerifyFile(DllPath, &s);
+        signer = s ? s : PhCreateString(LokiVerifyResultToLabel(res));
+
+        PhAcquireQueuedLockExclusive(&LokiDllCacheLock);
+        if (!LokiDllVerifyCache)
+            LokiDllVerifyCache = PhCreateList(128);
+        if (LokiDllVerifyCache->Count < 4096)
+        {
+            PLOKI_DLL_VERIFY_CACHE entry = PhAllocateZero(sizeof(LOKI_DLL_VERIFY_CACHE));
+            entry->PathLower = PhReferenceObject(lower);
+            entry->VerifyResult = res;
+            entry->SignerText = PhReferenceObject(signer);
+            PhAddItemList(LokiDllVerifyCache, entry);
+        }
+        PhReleaseQueuedLockExclusive(&LokiDllCacheLock);
+    }
+
+    PhDereferenceObject(lower);
+    if (SignerOut)
+        *SignerOut = signer;
+    else
+        PhClearReference(&signer);
+    return res;
+}
+
+static VOID LokipAddAnomaly(
+    _Inout_ PPH_LIST List,
+    _In_ PPH_PROCESS_ITEM Proc,
+    _In_opt_ PPH_STRING Win32Path,
+    _In_ LOKI_SEVERITY Severity,
+    _In_ PCWSTR Rule,
+    _In_ PPH_STRING Details
+    );
+
+static VOID LokipCheckProcessSuspiciousDlls(
+    _Inout_ PPH_LIST NextList,
+    _In_ PPH_PROCESS_ITEM Proc,
+    _In_opt_ PPH_STRING Win32Path
+    )
+{
+    HANDLE snap;
+    MODULEENTRY32W me;
+    ULONG hits = 0;
+
+    if (!Proc->ProcessId || HandleToUlong(Proc->ProcessId) <= 4 || Proc->IsProtectedProcess)
+        return;
+
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, HandleToUlong(Proc->ProcessId));
+    if (snap == INVALID_HANDLE_VALUE)
+        return;
+
+    me.dwSize = sizeof(me);
+    if (Module32FirstW(snap, &me))
+    {
+        while (Module32NextW(snap, &me)) // Skip first entry (main executable)
+        {
+            PPH_STRING modPath;
+            if (!me.szExePath[0])
+                continue;
+
+            modPath = PhCreateString(me.szExePath);
+            if (LokipIsSuspiciousDropPath(modPath))
+            {
+                PPH_STRING modSigner = NULL;
+                VERIFY_RESULT vr = LokipVerifyDllCached(modPath->Buffer, &modSigner);
+
+                if (vr != VrTrusted && vr != VrUnknown)
+                {
+                    LokipAddAnomaly(
+                        NextList,
+                        Proc,
+                        Win32Path ? Win32Path : modPath,
+                        LokiSeverityAlert,
+                        LOKI_STR(L"Unsigned DLL Loaded from High-Risk Folder (Side-Loading)", L"Nạp DLL chưa ký từ thư mục nhạy cảm (Nghi DLL Side-Loading)"),
+                        PhFormatString(
+                            LOKI_STR(
+                                L"Process \"%s\" (PID %lu) loaded unsigned DLL \"%s\" (Status: %s).",
+                                L"Tiến trình \"%s\" (PID %lu) đã nạp DLL chưa ký \"%s\" (Trạng thái: %s)."
+                                ),
+                            Proc->ProcessName ? Proc->ProcessName->Buffer : L"(unknown)",
+                            HandleToUlong(Proc->ProcessId),
+                            modPath->Buffer,
+                            modSigner ? modSigner->Buffer : LokiVerifyResultToLabel(vr)
+                            )
+                        );
+                    hits++;
+                }
+                PhClearReference(&modSigner);
+            }
+            PhDereferenceObject(modPath);
+
+            if (hits >= 3)
+                break;
+        }
+    }
+
+    CloseHandle(snap);
+}
+
 static VOID LokipAddAnomaly(
     _Inout_ PPH_LIST List,
     _In_ PPH_PROCESS_ITEM Proc,
@@ -250,6 +406,7 @@ VOID LokiAnomalyRunCheck(
     ULONG processCount = 0;
     PPH_LIST nextList;
     BOOLEAN doRwx;
+    BOOLEAN doDlls;
     ULONG64 nowTick;
 
     if (!PhGetIntegerSetting(SETTING_NAME_ANOMALY_ENABLED) && !ForceRwxCheck)
@@ -261,6 +418,7 @@ VOID LokiAnomalyRunCheck(
 
     LokiLastAnomalyTick = nowTick;
     doRwx = ForceRwxCheck || !!PhGetIntegerSetting(SETTING_NAME_ANOMALY_RWX);
+    doDlls = ForceRwxCheck || !!PhGetIntegerSetting(SETTING_NAME_ANOMALY_DLLS);
 
     PhEnumProcessItems(&processItems, &processCount);
     if (!processItems)
@@ -392,11 +550,33 @@ VOID LokiAnomalyRunCheck(
             }
         }
 
+        // 4. Unsigned DLL loaded from high-risk folder (DLL side-loading / hijacking)
+        if (doDlls && !proc->IsDotNet)
+            LokipCheckProcessSuspiciousDlls(nextList, proc, win32Path);
+
         PhClearReference(&win32Path);
     }
 
     PhDereferenceObjects(processItems, processCount);
     PhFree(processItems);
+
+    for (ULONG i = 0; i < nextList->Count; i++)
+    {
+        PLOKI_ANOMALY_ENTRY ae = nextList->Items[i];
+        if (ae->Severity == LokiSeverityAlert)
+        {
+            LokiNotifyLiveAlert(
+                ae->Severity,
+                L"Anomaly",
+                ae->ProcessId,
+                ae->CreateTime,
+                ae->ProcessName ? ae->ProcessName->Buffer : NULL,
+                ae->TargetPath ? ae->TargetPath->Buffer : NULL,
+                ae->RuleSummary ? ae->RuleSummary->Buffer : NULL,
+                ae->Details ? ae->Details->Buffer : NULL
+                );
+        }
+    }
 
     {
         ULONG prevCount = 0;

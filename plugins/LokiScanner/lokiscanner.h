@@ -43,6 +43,17 @@
 #define SETTING_NAME_VT_API_KEY (PLUGIN_NAME L".VtApiKey")
 #define SETTING_NAME_ABUSEIPDB_KEY (PLUGIN_NAME L".AbuseIpDbKey")
 #define SETTING_NAME_LANGUAGE (PLUGIN_NAME L".Language")
+#define SETTING_NAME_SYSMON_SOURCE (PLUGIN_NAME L".SysmonSource")
+#define SETTING_NAME_SYSMON_MAX_EVENTS (PLUGIN_NAME L".SysmonMaxEvents")
+#define SETTING_NAME_SYSMON_WATCH (PLUGIN_NAME L".SysmonWatch")
+#define SETTING_NAME_CUSTOM_IOC_FILE (PLUGIN_NAME L".CustomIocFile")
+#define SETTING_NAME_QUARANTINE_DIR (PLUGIN_NAME L".QuarantineDir")
+#define SETTING_NAME_SCHEDULE_HOURS (PLUGIN_NAME L".ScheduleIntervalHours")
+#define SETTING_NAME_AUTO_SCAN_ON_ALERT (PLUGIN_NAME L".AutoScanOnAlert")
+#define SETTING_NAME_AUTO_SUSPEND_ON_ALERT (PLUGIN_NAME L".AutoSuspendOnAlert")
+#define SETTING_NAME_ANOMALY_DLLS (PLUGIN_NAME L".AnomalyDllCheck")
+#define SETTING_NAME_WEBHOOK_URL (PLUGIN_NAME L".WebhookUrl")
+#define SETTING_NAME_SYSLOG_SERVER (PLUGIN_NAME L".SyslogServer")
 #define SETTING_NAME_WINDOW_POSITION (PLUGIN_NAME L".WindowPosition")
 #define SETTING_NAME_WINDOW_SIZE (PLUGIN_NAME L".WindowSize")
 #define SETTING_NAME_LISTVIEW_COLUMNS (PLUGIN_NAME L".ListViewColumns")
@@ -69,6 +80,14 @@
 #define MENUITEM_LOKI_NET_ISOLATE_PROC 16
 #define MENUITEM_LOKI_NET_SCAN_PROC 17
 #define MENUITEM_LOKI_TOGGLE_LANG 18
+#define MENUITEM_LOKI_SYSMON 19
+#define MENUITEM_LOKI_PROCESS_SYSMON 20
+#define MENUITEM_LOKI_QUARANTINE 21
+#define MENUITEM_LOKI_DUMP_FULL 22
+#define MENUITEM_LOKI_DUMP_RWX 23
+#define MENUITEM_LOKI_DFIR_BUNDLE 24
+#define MENUITEM_LOKI_SCAN_SINGLE_PROC 25
+#define MENUITEM_LOKI_DEFENSE 26
 
 #define LOKI_LANG_ENGLISH 0
 #define LOKI_LANG_VIETNAMESE 1
@@ -84,6 +103,9 @@
 #define WM_LOKI_UPDATE_FINISHED (WM_APP + 504)
 #define WM_LOKI_PERSISTENCE_DONE (WM_APP + 505)
 #define WM_LOKI_NETINTEL_UPDATED (WM_APP + 506)
+#define WM_LOKI_SYSMON_DONE (WM_APP + 507)
+#define WM_LOKI_VT_HASH_DONE (WM_APP + 508)
+#define WM_LOKI_DEFENSE_DONE (WM_APP + 509)
 
 typedef enum _LOKI_SEVERITY
 {
@@ -191,6 +213,12 @@ BOOLEAN LokiIsScanRunning(
 
 BOOLEAN LokiStartScan(
     _In_opt_ HWND NotifyWindowHandle,
+    _Out_opt_ PPH_STRING *ErrorMessage
+    );
+
+BOOLEAN LokiStartSingleTargetScan(
+    _In_opt_ HWND NotifyWindowHandle,
+    _In_ PCWSTR TargetPath,
     _Out_opt_ PPH_STRING *ErrorMessage
     );
 
@@ -385,6 +413,35 @@ VOID LokiExportIncidentReportDialog(
     _In_opt_ PCWSTR TargetPath
     );
 
+VOID LokiDumpProcessMemoryDialog(
+    _In_ HWND WindowHandle,
+    _In_ HANDLE ProcessId,
+    _In_opt_ PCWSTR ProcessName,
+    _In_ BOOLEAN RwxOnly
+    );
+
+VOID LokiExportDfirBundleDialog(
+    _In_ HWND WindowHandle,
+    _In_opt_ HANDLE TargetProcessId,
+    _In_opt_ PCWSTR TargetProcessName,
+    _In_opt_ PCWSTR TargetPath
+    );
+
+PPH_STRING LokiGetQuarantineDirectory(
+    VOID
+    );
+
+VOID LokiQuarantineShowDialog(
+    _In_opt_ HWND ParentWindowHandle
+    );
+
+VOID LokiWriteQuarantineMeta(
+    _In_ PCWSTR QuarantineFilePath,
+    _In_ PCWSTR OriginalPath,
+    _In_opt_ PCWSTR RuleSummary,
+    _In_opt_ PCWSTR Sha256
+    );
+
 // netintel.c
 VOID LokiNetIntelInitialize(
     VOID
@@ -420,6 +477,115 @@ BOOLEAN LokiSmartFilterHasSyntax(
 
 BOOLEAN LokiSmartFilterMatchesProcessNode(
     _In_ PPH_PROCESS_NODE ProcessNode
+    );
+
+_Success_(return)
+BOOLEAN LokiVtLookupFileHash(
+    _In_ PCWSTR HashHex,
+    _Out_ PPH_STRING *SummaryText,
+    _Out_opt_ PBOOLEAN IsMalicious,
+    _Out_opt_ PPH_STRING *ErrorMessage
+    );
+
+BOOLEAN LokiVtGetCachedFileHashSummary(
+    _In_ PCWSTR HashHex,
+    _Out_ PPH_STRING *SummaryText,
+    _Out_opt_ PBOOLEAN IsMalicious
+    );
+
+// sysmon.c
+VOID LokiSysmonInitialize(
+    VOID
+    );
+
+VOID LokiSysmonUninitialize(
+    VOID
+    );
+
+VOID LokiSysmonShowDialog(
+    _In_opt_ HWND ParentWindowHandle,
+    _In_opt_ PCWSTR InitialFilterText
+    );
+
+VOID LokiSysmonTickWatcher(
+    VOID
+    );
+
+_Success_(return)
+BOOLEAN LokiSysmonQueryProcessAlertSummary(
+    _In_ PPH_PROCESS_ITEM ProcessItem,
+    _Out_ PLOKI_SEVERITY MaxSeverity,
+    _Out_opt_ PPH_STRING *SummaryText
+    );
+
+PPH_LIST LokiSysmonQueryProcessEvents(
+    _In_opt_ HANDLE ProcessId,
+    _In_opt_ PCWSTR ProcessName,
+    _In_ ULONG MaxEvents
+    );
+
+VOID LokiSysmonReleaseProcessEventStrings(
+    _In_ PPH_LIST Lines
+    );
+
+VOID LokiSysmonReloadIocRules(
+    VOID
+    );
+
+LONG LokiSysmonCheckCustomIoc(
+    _In_opt_ PCWSTR Text,
+    _In_opt_ PCWSTR HashText,
+    _In_opt_ PCWSTR IpText,
+    _Out_opt_ PPH_STRING *MatchedRule
+    );
+
+VOID LokiSysmonExportWatcherCsvToStream(
+    _In_ PPH_FILE_STREAM FileStream
+    );
+
+// scanner.c scheduler & auto-response
+VOID LokiScannerTickScheduler(
+    VOID
+    );
+
+VOID LokiNotifyLiveAlert(
+    _In_ LOKI_SEVERITY Severity,
+    _In_ PCWSTR SourceTag,
+    _In_opt_ HANDLE ProcessId,
+    _In_opt_ LARGE_INTEGER ProcessCreateTime,
+    _In_opt_ PCWSTR ProcessName,
+    _In_opt_ PCWSTR TargetPath,
+    _In_opt_ PCWSTR RuleSummary,
+    _In_opt_ PCWSTR Details
+    );
+
+// defense.c
+VOID LokiDefenseInitialize(
+    VOID
+    );
+
+VOID LokiDefenseUninitialize(
+    VOID
+    );
+
+VOID LokiDefenseShowDialog(
+    _In_opt_ HWND ParentWindowHandle,
+    _In_opt_ PCWSTR InitialFilterText
+    );
+
+VOID LokiSendExternalAlert(
+    _In_ LOKI_SEVERITY Severity,
+    _In_ PCWSTR SourceTag,
+    _In_opt_ HANDLE ProcessId,
+    _In_opt_ PCWSTR ProcessName,
+    _In_opt_ PCWSTR RuleSummary,
+    _In_opt_ PCWSTR Details
+    );
+
+VOID LokiSendTestExternalAlert(
+    _In_opt_ HWND OwnerWindow,
+    _In_opt_ PCWSTR WebhookUrl,
+    _In_opt_ PCWSTR SyslogServer
     );
 
 #endif

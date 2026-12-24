@@ -170,7 +170,17 @@ INT_PTR CALLBACK LokiOptionsDlgProc(
             LokiApplyDialogText(WindowHandle, IDC_OPT_ANOMALY_ENABLED, L"Enable live Anomaly detector", L"Bật phát hiện bất thường trực tiếp");
             LokiApplyDialogText(WindowHandle, IDC_OPT_ANOMALY_RWX, L"Check Private RWX injection", L"Kiểm tra vùng nhớ RWX tiêm mã");
             LokiApplyDialogText(WindowHandle, IDC_OPT_GEOIP_ENABLED, L"Lookup GeoIP in Network tab", L"Tra cứu GeoIP ở tab Network");
+            LokiApplyDialogText(WindowHandle, IDC_OPT_SYSMON_WATCH, L"Background Sysmon Alert Watcher", L"Theo dõi cảnh báo Sysmon nền");
+            LokiApplyDialogText(WindowHandle, IDC_OPT_ANOMALY_DLLS, L"Check unsigned/hijacked DLLs", L"Kiểm tra DLL chưa ký / side-loading");
             LokiApplyDialogText(WindowHandle, IDC_OPT_LANG_LABEL, L"Language / Ngôn ngữ:", L"Ngôn ngữ / Language:");
+            LokiApplyDialogText(WindowHandle, IDC_OPT_IOC_LABEL, L"Custom IOC / Whitelist file:", L"Tệp luật IOC / Whitelist tùy chỉnh:");
+            LokiApplyDialogText(WindowHandle, IDC_OPT_IOC_BROWSE, L"Browse...", L"Chọn file...");
+            LokiApplyDialogText(WindowHandle, IDC_OPT_AUTO_SCAN_ALERT, L"Auto-scan target on new ALERT", L"Tự quét mục tiêu khi có ALERT");
+            LokiApplyDialogText(WindowHandle, IDC_OPT_AUTO_SUSPEND, L"Auto-suspend ALERT processes", L"Tự tạm dừng tiến trình ALERT");
+            LokiApplyDialogText(WindowHandle, IDC_OPT_SCHED_LABEL, L"Scheduled full scan (hours, 0=off):", L"Lịch quét định kỳ (giờ, 0=tắt):");
+            LokiApplyDialogText(WindowHandle, IDC_OPT_WEBHOOK_LABEL, L"Webhook URL (Slack/TG/Discord):", L"Webhook URL (Slack/TG/Discord):");
+            LokiApplyDialogText(WindowHandle, IDC_OPT_SYSLOG_LABEL, L"SIEM Syslog (host:port):", L"SIEM Syslog (host:port):");
+            LokiApplyDialogText(WindowHandle, IDC_OPT_ALERT_TEST, L"Test Alert", L"Thử gửi");
             LokiApplyDialogText(WindowHandle, IDC_OPT_VT_KEY_LABEL, L"VirusTotal API Key (optional):", L"Khóa API VirusTotal (tùy chọn):");
             LokiApplyDialogText(WindowHandle, IDC_OPT_ABUSE_KEY_LABEL, L"AbuseIPDB API Key (optional):", L"Khóa API AbuseIPDB (tùy chọn):");
             LokiApplyDialogText(WindowHandle, IDC_OPT_EXCLUDE_PROCS_LABEL, L"Excluded processes (--excludeprocess, separated by |):", L"Loại trừ tiến trình (--excludeprocess, cách nhau bằng |):");
@@ -198,15 +208,37 @@ INT_PTR CALLBACK LokiOptionsDlgProc(
                 PhGetIntegerSetting(SETTING_NAME_ANOMALY_RWX) ? BST_CHECKED : BST_UNCHECKED);
             Button_SetCheck(GetDlgItem(WindowHandle, IDC_OPT_GEOIP_ENABLED),
                 PhGetIntegerSetting(SETTING_NAME_NETINTEL_GEOIP) ? BST_CHECKED : BST_UNCHECKED);
+            Button_SetCheck(GetDlgItem(WindowHandle, IDC_OPT_SYSMON_WATCH),
+                PhGetIntegerSetting(SETTING_NAME_SYSMON_WATCH) ? BST_CHECKED : BST_UNCHECKED);
+            Button_SetCheck(GetDlgItem(WindowHandle, IDC_OPT_ANOMALY_DLLS),
+                PhGetIntegerSetting(SETTING_NAME_ANOMALY_DLLS) ? BST_CHECKED : BST_UNCHECKED);
+            Button_SetCheck(GetDlgItem(WindowHandle, IDC_OPT_AUTO_SCAN_ALERT),
+                PhGetIntegerSetting(SETTING_NAME_AUTO_SCAN_ON_ALERT) ? BST_CHECKED : BST_UNCHECKED);
+            Button_SetCheck(GetDlgItem(WindowHandle, IDC_OPT_AUTO_SUSPEND),
+                PhGetIntegerSetting(SETTING_NAME_AUTO_SUSPEND_ON_ALERT) ? BST_CHECKED : BST_UNCHECKED);
+            SetDlgItemInt(WindowHandle, IDC_OPT_SCHED_HOURS,
+                PhGetIntegerSetting(SETTING_NAME_SCHEDULE_HOURS), FALSE);
 
             {
+                PPH_STRING iocFile = PhGetStringSetting(SETTING_NAME_CUSTOM_IOC_FILE);
                 PPH_STRING vtKey = PhGetStringSetting(SETTING_NAME_VT_API_KEY);
                 PPH_STRING abuseKey = PhGetStringSetting(SETTING_NAME_ABUSEIPDB_KEY);
+                PPH_STRING webhook = PhGetStringSetting(SETTING_NAME_WEBHOOK_URL);
+                PPH_STRING syslog = PhGetStringSetting(SETTING_NAME_SYSLOG_SERVER);
+                PhSetDialogItemText(WindowHandle, IDC_OPT_IOC_FILE, PhGetStringOrEmpty(iocFile));
                 PhSetDialogItemText(WindowHandle, IDC_OPT_VT_KEY, PhGetStringOrEmpty(vtKey));
                 PhSetDialogItemText(WindowHandle, IDC_OPT_ABUSE_KEY, PhGetStringOrEmpty(abuseKey));
+                PhSetDialogItemText(WindowHandle, IDC_OPT_WEBHOOK_URL, PhGetStringOrEmpty(webhook));
+                PhSetDialogItemText(WindowHandle, IDC_OPT_SYSLOG_SERVER, PhGetStringOrEmpty(syslog));
+                PhClearReference(&iocFile);
                 PhClearReference(&vtKey);
                 PhClearReference(&abuseKey);
+                PhClearReference(&webhook);
+                PhClearReference(&syslog);
             }
+            Edit_SetCueBannerText(GetDlgItem(WindowHandle, IDC_OPT_IOC_FILE), L"e.g. C:\\Tools\\custom_ioc.txt (lines: +keyword or !whitelist)");
+            Edit_SetCueBannerText(GetDlgItem(WindowHandle, IDC_OPT_WEBHOOK_URL), L"https://hooks.slack.com/... or discord/telegram webhook");
+            Edit_SetCueBannerText(GetDlgItem(WindowHandle, IDC_OPT_SYSLOG_SERVER), L"e.g. 192.168.1.50:514");
 
             SetDlgItemInt(WindowHandle, IDC_OPT_MAX_WORKINGSET,
                 PhGetIntegerSetting(SETTING_NAME_MAX_WORKING_SET), FALSE);
@@ -223,6 +255,11 @@ INT_PTR CALLBACK LokiOptionsDlgProc(
             PhAddLayoutItem(&OptionsLayoutManager, GetDlgItem(WindowHandle, IDC_OPT_LOKI_GROUP), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
             PhAddLayoutItem(&OptionsLayoutManager, GetDlgItem(WindowHandle, IDC_OPT_LOKI_PATH), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
             PhAddLayoutItem(&OptionsLayoutManager, GetDlgItem(WindowHandle, IDC_OPT_LOKI_BROWSE), NULL, PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
+            PhAddLayoutItem(&OptionsLayoutManager, GetDlgItem(WindowHandle, IDC_OPT_IOC_FILE), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
+            PhAddLayoutItem(&OptionsLayoutManager, GetDlgItem(WindowHandle, IDC_OPT_IOC_BROWSE), NULL, PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
+            PhAddLayoutItem(&OptionsLayoutManager, GetDlgItem(WindowHandle, IDC_OPT_WEBHOOK_URL), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
+            PhAddLayoutItem(&OptionsLayoutManager, GetDlgItem(WindowHandle, IDC_OPT_SYSLOG_SERVER), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
+            PhAddLayoutItem(&OptionsLayoutManager, GetDlgItem(WindowHandle, IDC_OPT_ALERT_TEST), NULL, PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
             PhAddLayoutItem(&OptionsLayoutManager, GetDlgItem(WindowHandle, IDC_OPT_VT_KEY), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
             PhAddLayoutItem(&OptionsLayoutManager, GetDlgItem(WindowHandle, IDC_OPT_ABUSE_KEY), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
             PhAddLayoutItem(&OptionsLayoutManager, GetDlgItem(WindowHandle, IDC_OPT_EXCLUDE_PROCS), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
@@ -289,10 +326,33 @@ INT_PTR CALLBACK LokiOptionsDlgProc(
                 Button_GetCheck(GetDlgItem(WindowHandle, IDC_OPT_ANOMALY_RWX)) == BST_CHECKED);
             PhSetIntegerSetting(SETTING_NAME_NETINTEL_GEOIP,
                 Button_GetCheck(GetDlgItem(WindowHandle, IDC_OPT_GEOIP_ENABLED)) == BST_CHECKED);
+            PhSetIntegerSetting(SETTING_NAME_SYSMON_WATCH,
+                Button_GetCheck(GetDlgItem(WindowHandle, IDC_OPT_SYSMON_WATCH)) == BST_CHECKED);
+            PhSetIntegerSetting(SETTING_NAME_ANOMALY_DLLS,
+                Button_GetCheck(GetDlgItem(WindowHandle, IDC_OPT_ANOMALY_DLLS)) == BST_CHECKED);
+            PhSetIntegerSetting(SETTING_NAME_AUTO_SCAN_ON_ALERT,
+                Button_GetCheck(GetDlgItem(WindowHandle, IDC_OPT_AUTO_SCAN_ALERT)) == BST_CHECKED);
+            PhSetIntegerSetting(SETTING_NAME_AUTO_SUSPEND_ON_ALERT,
+                Button_GetCheck(GetDlgItem(WindowHandle, IDC_OPT_AUTO_SUSPEND)) == BST_CHECKED);
 
             {
+                BOOL schedOk = FALSE;
+                ULONG schedHours = GetDlgItemInt(WindowHandle, IDC_OPT_SCHED_HOURS, &schedOk, FALSE);
+                if (schedOk)
+                    PhSetIntegerSetting(SETTING_NAME_SCHEDULE_HOURS, schedHours);
+            }
+
+            {
+                PPH_STRING iocFile = PhGetWindowText(GetDlgItem(WindowHandle, IDC_OPT_IOC_FILE));
                 PPH_STRING vtKey = PhGetWindowText(GetDlgItem(WindowHandle, IDC_OPT_VT_KEY));
                 PPH_STRING abuseKey = PhGetWindowText(GetDlgItem(WindowHandle, IDC_OPT_ABUSE_KEY));
+                PPH_STRING webhook = PhGetWindowText(GetDlgItem(WindowHandle, IDC_OPT_WEBHOOK_URL));
+                PPH_STRING syslog = PhGetWindowText(GetDlgItem(WindowHandle, IDC_OPT_SYSLOG_SERVER));
+                if (iocFile)
+                {
+                    PhSetStringSetting2(SETTING_NAME_CUSTOM_IOC_FILE, &iocFile->sr);
+                    PhDereferenceObject(iocFile);
+                }
                 if (vtKey)
                 {
                     PhSetStringSetting2(SETTING_NAME_VT_API_KEY, &vtKey->sr);
@@ -303,7 +363,19 @@ INT_PTR CALLBACK LokiOptionsDlgProc(
                     PhSetStringSetting2(SETTING_NAME_ABUSEIPDB_KEY, &abuseKey->sr);
                     PhDereferenceObject(abuseKey);
                 }
+                if (webhook)
+                {
+                    PhSetStringSetting2(SETTING_NAME_WEBHOOK_URL, &webhook->sr);
+                    PhDereferenceObject(webhook);
+                }
+                if (syslog)
+                {
+                    PhSetStringSetting2(SETTING_NAME_SYSLOG_SERVER, &syslog->sr);
+                    PhDereferenceObject(syslog);
+                }
             }
+
+            LokiSysmonReloadIocRules();
 
             maxWs = GetDlgItemInt(WindowHandle, IDC_OPT_MAX_WORKINGSET, &translated, FALSE);
             if (translated)
@@ -356,6 +428,48 @@ INT_PTR CALLBACK LokiOptionsDlgProc(
                     }
 
                     PhFreeFileDialog(fileDialog);
+                }
+                break;
+            case IDC_OPT_IOC_BROWSE:
+                {
+                    static PH_FILETYPE_FILTER filters[] =
+                    {
+                        { L"IOC / Rule text files (*.txt;*.ioc)", L"*.txt;*.ioc" },
+                        { L"All files (*.*)", L"*.*" }
+                    };
+                    PVOID fileDialog;
+                    PPH_STRING currentPath;
+
+                    fileDialog = PhCreateOpenFileDialog();
+                    PhSetFileDialogFilter(fileDialog, filters, RTL_NUMBER_OF(filters));
+
+                    currentPath = PhGetWindowText(GetDlgItem(WindowHandle, IDC_OPT_IOC_FILE));
+                    if (!PhIsNullOrEmptyString(currentPath))
+                        PhSetFileDialogFileName(fileDialog, currentPath->Buffer);
+                    PhClearReference(&currentPath);
+
+                    if (PhShowFileDialog(WindowHandle, fileDialog))
+                    {
+                        PPH_STRING fileName = PhGetFileDialogFileName(fileDialog);
+                        if (!PhIsNullOrEmptyString(fileName))
+                            PhSetDialogItemText(WindowHandle, IDC_OPT_IOC_FILE, fileName->Buffer);
+                        PhClearReference(&fileName);
+                    }
+
+                    PhFreeFileDialog(fileDialog);
+                }
+                break;
+            case IDC_OPT_ALERT_TEST:
+                {
+                    PPH_STRING webhook = PhGetWindowText(GetDlgItem(WindowHandle, IDC_OPT_WEBHOOK_URL));
+                    PPH_STRING syslog = PhGetWindowText(GetDlgItem(WindowHandle, IDC_OPT_SYSLOG_SERVER));
+                    LokiSendTestExternalAlert(
+                        WindowHandle,
+                        webhook ? webhook->Buffer : NULL,
+                        syslog ? syslog->Buffer : NULL
+                        );
+                    PhClearReference(&webhook);
+                    PhClearReference(&syslog);
                 }
                 break;
             case IDC_OPT_SCAN_ADD:

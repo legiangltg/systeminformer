@@ -11,6 +11,7 @@
 
 #define COBJMACROS
 #include "lokiscanner.h"
+#include <stdlib.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <taskschd.h>
@@ -81,6 +82,8 @@ typedef struct _LOKI_PERSISTENCE_CTX
     BOOLEAN HideMicrosoft;
     BOOLEAN Loading;
     PPH_STRING FilterText;
+    LONG SortColumn;
+    BOOLEAN SortDescending;
 } LOKI_PERSISTENCE_CTX, *PLOKI_PERSISTENCE_CTX;
 
 static HWND LokiPerDialogHandle = NULL;
@@ -984,6 +987,167 @@ static NTSTATUS NTAPI LokipPersistenceScanWorker(
     return STATUS_SUCCESS;
 }
 
+static PCWSTR LokipPerColText(
+    _In_ PLOKI_PERSISTENCE_ENTRY Entry,
+    _In_ ULONG Column
+    )
+{
+    switch (Column)
+    {
+    case PER_COL_CATEGORY: return PhGetStringOrEmpty(Entry->CategoryName);
+    case PER_COL_NAME: return PhGetStringOrEmpty(Entry->EntryName);
+    case PER_COL_RISK: return PhGetStringOrEmpty(Entry->RiskText);
+    case PER_COL_SIGNER: return PhGetStringOrEmpty(Entry->SignerText);
+    case PER_COL_PATH: return Entry->ImagePath ? Entry->ImagePath->Buffer : L"-";
+    case PER_COL_COMMAND: return PhGetStringOrEmpty(Entry->CommandLine);
+    case PER_COL_SHA256: return PhGetStringOrEmpty(Entry->Sha256Text);
+    default: return L"";
+    }
+}
+
+static BOOLEAN LokipPerTextContainsI(
+    _In_opt_ PCWSTR Haystack,
+    _In_ PCPH_STRINGREF Needle
+    )
+{
+    PH_STRINGREF hayRef;
+    if (!Haystack || !Haystack[0] || !Needle || Needle->Length == 0)
+        return FALSE;
+    PhInitializeStringRefLongHint(&hayRef, Haystack);
+    return PhFindStringInStringRef(&hayRef, (PPH_STRINGREF)Needle, TRUE) != SIZE_MAX;
+}
+
+static BOOLEAN LokipPerMatchesToken(
+    _In_ PLOKI_PERSISTENCE_ENTRY Entry,
+    _In_ PCPH_STRINGREF Token
+    )
+{
+    PH_STRINGREF prefix;
+    PH_STRINGREF value;
+
+    if (!Token || Token->Length == 0)
+        return TRUE;
+
+    if (PhSplitStringRefAtChar(Token, L':', &prefix, &value) && value.Length > 0)
+    {
+        LONG targetCol = -1;
+        if (PhEqualStringRef2(&prefix, L"cat", TRUE) || PhEqualStringRef2(&prefix, L"category", TRUE))
+            targetCol = PER_COL_CATEGORY;
+        else if (PhEqualStringRef2(&prefix, L"name", TRUE) || PhEqualStringRef2(&prefix, L"entry", TRUE))
+            targetCol = PER_COL_NAME;
+        else if (PhEqualStringRef2(&prefix, L"risk", TRUE) || PhEqualStringRef2(&prefix, L"status", TRUE))
+            targetCol = PER_COL_RISK;
+        else if (PhEqualStringRef2(&prefix, L"signer", TRUE))
+            targetCol = PER_COL_SIGNER;
+        else if (PhEqualStringRef2(&prefix, L"path", TRUE))
+            targetCol = PER_COL_PATH;
+        else if (PhEqualStringRef2(&prefix, L"cmd", TRUE) || PhEqualStringRef2(&prefix, L"command", TRUE))
+            targetCol = PER_COL_COMMAND;
+        else if (PhEqualStringRef2(&prefix, L"hash", TRUE) || PhEqualStringRef2(&prefix, L"sha256", TRUE))
+            targetCol = PER_COL_SHA256;
+
+        if (targetCol >= 0)
+            return LokipPerTextContainsI(LokipPerColText(Entry, (ULONG)targetCol), &value);
+    }
+
+    return (Entry->CategoryName && PhFindStringInStringRef(&Entry->CategoryName->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX) ||
+        (Entry->EntryName && PhFindStringInStringRef(&Entry->EntryName->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX) ||
+        (Entry->CommandLine && PhFindStringInStringRef(&Entry->CommandLine->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX) ||
+        (Entry->ImagePath && PhFindStringInStringRef(&Entry->ImagePath->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX) ||
+        (Entry->SignerText && PhFindStringInStringRef(&Entry->SignerText->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX) ||
+        (Entry->RiskText && PhFindStringInStringRef(&Entry->RiskText->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX) ||
+        (Entry->Sha256Text && PhFindStringInStringRef(&Entry->Sha256Text->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX);
+}
+
+static BOOLEAN LokipPerMatchesFilter(
+    _In_ PLOKI_PERSISTENCE_ENTRY Entry,
+    _In_opt_ PPH_STRING FilterText
+    )
+{
+    if (PhIsNullOrEmptyString(FilterText))
+        return TRUE;
+
+    {
+        PH_STRINGREF remaining = FilterText->sr;
+        PH_STRINGREF token;
+
+        while (remaining.Length != 0)
+        {
+            PhSplitStringRefAtChar(&remaining, L' ', &token, &remaining);
+            if (token.Length == 0)
+                continue;
+
+            if (token.Buffer[0] == L'!' && token.Length > sizeof(WCHAR))
+            {
+                PH_STRINGREF neg = { token.Length - sizeof(WCHAR), token.Buffer + 1 };
+                if (LokipPerMatchesToken(Entry, &neg))
+                    return FALSE;
+            }
+            else
+            {
+                if (!LokipPerMatchesToken(Entry, &token))
+                    return FALSE;
+            }
+        }
+    }
+
+    return TRUE;
+}
+
+static int __cdecl LokipPerCompareEntries(
+    void *ContextPtr,
+    const void *Elem1,
+    const void *Elem2
+    )
+{
+    PLOKI_PERSISTENCE_CTX ctx = ContextPtr;
+    PLOKI_PERSISTENCE_ENTRY a = *(PLOKI_PERSISTENCE_ENTRY *)Elem1;
+    PLOKI_PERSISTENCE_ENTRY b = *(PLOKI_PERSISTENCE_ENTRY *)Elem2;
+    int cmp = 0;
+
+    if (ctx->SortColumn == PER_COL_RISK)
+    {
+        int rA = a->IsSuspicious ? 2 : (!a->IsSignedTrusted ? 1 : 0);
+        int rB = b->IsSuspicious ? 2 : (!b->IsSignedTrusted ? 1 : 0);
+        cmp = (rA < rB) ? -1 : (rA > rB ? 1 : 0);
+    }
+
+    if (cmp == 0)
+    {
+        cmp = _wcsicmp(
+            LokipPerColText(a, (ULONG)ctx->SortColumn),
+            LokipPerColText(b, (ULONG)ctx->SortColumn)
+            );
+    }
+
+    return ctx->SortDescending ? -cmp : cmp;
+}
+
+static VOID LokipPerUpdateSortArrow(
+    _In_ PLOKI_PERSISTENCE_CTX Context
+    )
+{
+    HWND header = ListView_GetHeader(Context->ListViewHandle);
+    int count;
+
+    if (!header)
+        return;
+
+    count = Header_GetItemCount(header);
+    for (int i = 0; i < count; i++)
+    {
+        HDITEMW hdi = { 0 };
+        hdi.mask = HDI_FORMAT;
+        if (Header_GetItem(header, i, &hdi))
+        {
+            hdi.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
+            if (i == Context->SortColumn)
+                hdi.fmt |= Context->SortDescending ? HDF_SORTDOWN : HDF_SORTUP;
+            Header_SetItem(header, i, &hdi);
+        }
+    }
+}
+
 static VOID LokipPopulatePersistenceList(
     _In_ PLOKI_PERSISTENCE_CTX Context
     )
@@ -993,48 +1157,44 @@ static VOID LokipPopulatePersistenceList(
     PhClearReference(&Context->VisibleEntries);
     Context->VisibleEntries = PhCreateList(128);
 
-    SendMessageW(Context->ListViewHandle, WM_SETREDRAW, FALSE, 0);
-    ListView_DeleteAllItems(Context->ListViewHandle);
-
     if (Context->AllEntries)
     {
         for (ULONG i = 0; i < Context->AllEntries->Count; i++)
         {
             PLOKI_PERSISTENCE_ENTRY e = Context->AllEntries->Items[i];
-            BOOLEAN matchFilter = TRUE;
 
             if (Context->CategoryFilter != LokiPerCatAll && (ULONG)e->Category != Context->CategoryFilter)
                 continue;
             if (Context->HideMicrosoft && e->IsMicrosoftSigned && !e->IsSuspicious)
                 continue;
-            if (!PhIsNullOrEmptyString(Context->FilterText))
-            {
-                matchFilter =
-                    (e->EntryName && PhFindStringInStringRef(&e->EntryName->sr, &Context->FilterText->sr, TRUE) != SIZE_MAX) ||
-                    (e->CommandLine && PhFindStringInStringRef(&e->CommandLine->sr, &Context->FilterText->sr, TRUE) != SIZE_MAX) ||
-                    (e->ImagePath && PhFindStringInStringRef(&e->ImagePath->sr, &Context->FilterText->sr, TRUE) != SIZE_MAX) ||
-                    (e->SignerText && PhFindStringInStringRef(&e->SignerText->sr, &Context->FilterText->sr, TRUE) != SIZE_MAX) ||
-                    (e->RiskText && PhFindStringInStringRef(&e->RiskText->sr, &Context->FilterText->sr, TRUE) != SIZE_MAX);
-                if (!matchFilter)
-                    continue;
-            }
+            if (!LokipPerMatchesFilter(e, Context->FilterText))
+                continue;
 
             if (e->IsSuspicious)
                 suspCount++;
-
-            {
-                INT idx = PhAddListViewItem(Context->ListViewHandle, MAXINT, PhGetStringOrEmpty(e->CategoryName), e);
-                PhSetListViewSubItem(Context->ListViewHandle, idx, PER_COL_NAME, PhGetStringOrEmpty(e->EntryName));
-                PhSetListViewSubItem(Context->ListViewHandle, idx, PER_COL_RISK, PhGetStringOrEmpty(e->RiskText));
-                PhSetListViewSubItem(Context->ListViewHandle, idx, PER_COL_SIGNER, PhGetStringOrEmpty(e->SignerText));
-                PhSetListViewSubItem(Context->ListViewHandle, idx, PER_COL_PATH, e->ImagePath ? e->ImagePath->Buffer : L"-");
-                PhSetListViewSubItem(Context->ListViewHandle, idx, PER_COL_COMMAND, PhGetStringOrEmpty(e->CommandLine));
-                PhSetListViewSubItem(Context->ListViewHandle, idx, PER_COL_SHA256, PhGetStringOrEmpty(e->Sha256Text));
-                PhAddItemList(Context->VisibleEntries, e);
-            }
+            PhAddItemList(Context->VisibleEntries, e);
         }
     }
 
+    if (Context->VisibleEntries->Count > 1 && Context->SortColumn >= 0)
+        qsort_s(Context->VisibleEntries->Items, Context->VisibleEntries->Count, sizeof(PVOID), LokipPerCompareEntries, Context);
+
+    SendMessageW(Context->ListViewHandle, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(Context->ListViewHandle);
+
+    for (ULONG i = 0; i < Context->VisibleEntries->Count; i++)
+    {
+        PLOKI_PERSISTENCE_ENTRY e = Context->VisibleEntries->Items[i];
+        INT idx = PhAddListViewItem(Context->ListViewHandle, MAXINT, PhGetStringOrEmpty(e->CategoryName), e);
+        PhSetListViewSubItem(Context->ListViewHandle, idx, PER_COL_NAME, PhGetStringOrEmpty(e->EntryName));
+        PhSetListViewSubItem(Context->ListViewHandle, idx, PER_COL_RISK, PhGetStringOrEmpty(e->RiskText));
+        PhSetListViewSubItem(Context->ListViewHandle, idx, PER_COL_SIGNER, PhGetStringOrEmpty(e->SignerText));
+        PhSetListViewSubItem(Context->ListViewHandle, idx, PER_COL_PATH, e->ImagePath ? e->ImagePath->Buffer : L"-");
+        PhSetListViewSubItem(Context->ListViewHandle, idx, PER_COL_COMMAND, PhGetStringOrEmpty(e->CommandLine));
+        PhSetListViewSubItem(Context->ListViewHandle, idx, PER_COL_SHA256, PhGetStringOrEmpty(e->Sha256Text));
+    }
+
+    LokipPerUpdateSortArrow(Context);
     SendMessageW(Context->ListViewHandle, WM_SETREDRAW, TRUE, 0);
 
     {
@@ -1050,6 +1210,90 @@ static VOID LokipPopulatePersistenceList(
         PhSetDialogItemText(Context->WindowHandle, IDC_PER_STATUS, status->Buffer);
         PhDereferenceObject(status);
     }
+}
+
+static VOID LokipPerShowHeaderFilterMenu(
+    _In_ PLOKI_PERSISTENCE_CTX Context,
+    _In_ LONG Column,
+    _In_ POINT ScreenPoint
+    )
+{
+    static CONST PCWSTR colPrefixes[] = { L"cat:", L"name:", L"risk:", L"signer:", L"path:", L"cmd:", L"hash:" };
+    HMENU menu;
+    PPH_LIST distinct;
+    int cmd;
+
+    if (Column < 0 || Column >= RTL_NUMBER_OF(colPrefixes))
+        return;
+
+    menu = CreatePopupMenu();
+    if (!menu)
+        return;
+
+    AppendMenuW(menu, MF_STRING, 1, LOKI_STR(L"Sort Ascending (A -> Z)", L"Sắp xếp tăng dần (A -> Z)"));
+    AppendMenuW(menu, MF_STRING, 2, LOKI_STR(L"Sort Descending (Z -> A)", L"Sắp xếp giảm dần (Z -> A)"));
+    AppendMenuW(menu, MF_STRING, 3, LOKI_STR(L"Clear Column Filter", L"Xóa bộ lọc hiện tại"));
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+
+    distinct = PhCreateList(16);
+    if (Context->AllEntries)
+    {
+        for (ULONG i = 0; i < Context->AllEntries->Count && distinct->Count < 14; i++)
+        {
+            PLOKI_PERSISTENCE_ENTRY e = Context->AllEntries->Items[i];
+            PCWSTR val = LokipPerColText(e, (ULONG)Column);
+            BOOLEAN dup = FALSE;
+
+            if (!val || !val[0] || wcscmp(val, L"-") == 0)
+                continue;
+            for (ULONG j = 0; j < distinct->Count; j++)
+            {
+                if (PhEqualString2(distinct->Items[j], val, TRUE))
+                {
+                    dup = TRUE;
+                    break;
+                }
+            }
+            if (!dup)
+                PhAddItemList(distinct, PhCreateString(val));
+        }
+    }
+
+    for (ULONG i = 0; i < distinct->Count; i++)
+    {
+        PPH_STRING val = distinct->Items[i];
+        PPH_STRING label = PhFormatString(L"Filter: %.56s", val->Buffer);
+        AppendMenuW(menu, MF_STRING, 100 + i, label->Buffer);
+        PhDereferenceObject(label);
+    }
+
+    cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, ScreenPoint.x, ScreenPoint.y, 0, Context->WindowHandle, NULL);
+    DestroyMenu(menu);
+
+    if (cmd == 1 || cmd == 2)
+    {
+        Context->SortColumn = Column;
+        Context->SortDescending = (cmd == 2);
+        LokipPopulatePersistenceList(Context);
+    }
+    else if (cmd == 3)
+    {
+        PhSetDialogItemText(Context->WindowHandle, IDC_PER_FILTER_TEXT, L"");
+        PhClearReference(&Context->FilterText);
+        LokipPopulatePersistenceList(Context);
+    }
+    else if (cmd >= 100 && (ULONG)(cmd - 100) < distinct->Count)
+    {
+        PPH_STRING val = distinct->Items[cmd - 100];
+        PPH_STRING expr = PhFormatString(L"%s%s", colPrefixes[Column], val->Buffer);
+        PhSetDialogItemText(Context->WindowHandle, IDC_PER_FILTER_TEXT, expr->Buffer);
+        PhMoveReference(&Context->FilterText, expr);
+        LokipPopulatePersistenceList(Context);
+    }
+
+    for (ULONG i = 0; i < distinct->Count; i++)
+        PhDereferenceObject(distinct->Items[i]);
+    PhDereferenceObject(distinct);
 }
 
 static PLOKI_PERSISTENCE_ENTRY LokipGetSelectedPersistence(
@@ -1176,6 +1420,37 @@ static VOID LokipPersistenceApplyLanguage(
     LokiApplyDialogText(WindowHandle, IDOK, L"Close", L"Đóng");
 }
 
+typedef struct _LOKI_PER_VT_WORK
+{
+    HWND NotifyWindow;
+    PPH_STRING EntryName;
+    PPH_STRING Sha256;
+    PPH_STRING Summary;
+    PPH_STRING ErrorMessage;
+    BOOLEAN IsMalicious;
+} LOKI_PER_VT_WORK, *PLOKI_PER_VT_WORK;
+
+static NTSTATUS NTAPI LokipPerVtHashWorker(
+    _In_ PVOID Parameter
+    )
+{
+    PLOKI_PER_VT_WORK work = Parameter;
+    PH_AUTO_POOL autoPool;
+
+    PhInitializeAutoPool(&autoPool);
+    LokiVtLookupFileHash(work->Sha256->Buffer, &work->Summary, &work->IsMalicious, &work->ErrorMessage);
+    if (!PostMessageW(work->NotifyWindow, WM_LOKI_VT_HASH_DONE, 0, (LPARAM)work))
+    {
+        PhClearReference(&work->EntryName);
+        PhClearReference(&work->Sha256);
+        PhClearReference(&work->Summary);
+        PhClearReference(&work->ErrorMessage);
+        PhFree(work);
+    }
+    PhDeleteAutoPool(&autoPool);
+    return STATUS_SUCCESS;
+}
+
 static INT_PTR CALLBACK LokipPersistenceDlgProc(
     _In_ HWND WindowHandle,
     _In_ UINT WindowMessage,
@@ -1191,6 +1466,8 @@ static INT_PTR CALLBACK LokipPersistenceDlgProc(
         context->WindowHandle = WindowHandle;
         context->ParentWindowHandle = (HWND)lParam;
         context->HideMicrosoft = TRUE;
+        context->SortColumn = PER_COL_RISK;
+        context->SortDescending = TRUE;
         PhSetWindowContext(WindowHandle, PH_WINDOW_CONTEXT_DEFAULT, context);
     }
     else
@@ -1352,9 +1629,22 @@ static INT_PTR CALLBACK LokipPersistenceDlgProc(
                 PLOKI_PERSISTENCE_ENTRY e = LokipGetSelectedPersistence(context);
                 if (e && !PhIsNullOrEmptyString(e->Sha256Text))
                 {
-                    PPH_STRING url = PhFormatString(L"https://www.virustotal.com/gui/file/%s", e->Sha256Text->Buffer);
-                    PhShellExecute(WindowHandle, url->Buffer, NULL);
-                    PhDereferenceObject(url);
+                    PPH_STRING vtKey = PhGetStringSetting(SETTING_NAME_VT_API_KEY);
+                    if (!PhIsNullOrEmptyString(vtKey))
+                    {
+                        PLOKI_PER_VT_WORK work = PhAllocateZero(sizeof(LOKI_PER_VT_WORK));
+                        work->NotifyWindow = WindowHandle;
+                        work->EntryName = e->EntryName ? PhReferenceObject(e->EntryName) : PhCreateString(L"(entry)");
+                        work->Sha256 = PhReferenceObject(e->Sha256Text);
+                        PhCreateThread2(LokipPerVtHashWorker, work);
+                    }
+                    else
+                    {
+                        PPH_STRING url = PhFormatString(L"https://www.virustotal.com/gui/file/%s", e->Sha256Text->Buffer);
+                        PhShellExecute(WindowHandle, url->Buffer, NULL);
+                        PhDereferenceObject(url);
+                    }
+                    PhClearReference(&vtKey);
                 }
             }
             break;
@@ -1414,12 +1704,71 @@ static INT_PTR CALLBACK LokipPersistenceDlgProc(
             break;
         }
         break;
+    case WM_LOKI_VT_HASH_DONE:
+        {
+            PLOKI_PER_VT_WORK work = (PLOKI_PER_VT_WORK)lParam;
+            if (work)
+            {
+                if (work->ErrorMessage)
+                {
+                    PhShowError2(WindowHandle, L"VirusTotal API", L"%s\r\nSHA-256: %s",
+                        work->ErrorMessage->Buffer, work->Sha256->Buffer);
+                }
+                else if (work->IsMalicious)
+                {
+                    PhShowWarning2(WindowHandle, L"VirusTotal API", L"Entry: %s\r\nSHA-256: %s\r\nResult: %s",
+                        work->EntryName->Buffer, work->Sha256->Buffer, work->Summary ? work->Summary->Buffer : L"");
+                }
+                else
+                {
+                    PhShowInformation2(WindowHandle, L"VirusTotal API", L"Entry: %s\r\nSHA-256: %s\r\nResult: %s",
+                        work->EntryName->Buffer, work->Sha256->Buffer, work->Summary ? work->Summary->Buffer : L"");
+                }
+
+                PhClearReference(&work->EntryName);
+                PhClearReference(&work->Sha256);
+                PhClearReference(&work->Summary);
+                PhClearReference(&work->ErrorMessage);
+                PhFree(work);
+            }
+        }
+        break;
+    case WM_CONTEXTMENU:
+        {
+            HWND headerHwnd = ListView_GetHeader(context->ListViewHandle);
+            if (headerHwnd && (HWND)wParam == headerHwnd)
+            {
+                POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                POINT clientPt = pt;
+                HDHITTESTINFO hti = { 0 };
+                ScreenToClient(headerHwnd, &clientPt);
+                hti.pt = clientPt;
+                if ((int)SendMessageW(headerHwnd, HDM_HITTEST, 0, (LPARAM)&hti) >= 0 && hti.iItem >= 0)
+                {
+                    LokipPerShowHeaderFilterMenu(context, hti.iItem, pt);
+                    return TRUE;
+                }
+            }
+        }
+        break;
     case WM_NOTIFY:
         {
             LPNMHDR hdr = (LPNMHDR)lParam;
             if (hdr->hwndFrom == context->ListViewHandle)
             {
-                if (hdr->code == LVN_ITEMCHANGED)
+                if (hdr->code == LVN_COLUMNCLICK)
+                {
+                    LPNMLISTVIEW nm = (LPNMLISTVIEW)lParam;
+                    if (context->SortColumn == nm->iSubItem)
+                        context->SortDescending = !context->SortDescending;
+                    else
+                    {
+                        context->SortColumn = nm->iSubItem;
+                        context->SortDescending = (nm->iSubItem == PER_COL_RISK);
+                    }
+                    LokipPopulatePersistenceList(context);
+                }
+                else if (hdr->code == LVN_ITEMCHANGED)
                 {
                     PLOKI_PERSISTENCE_ENTRY e = LokipGetSelectedPersistence(context);
                     if (e)

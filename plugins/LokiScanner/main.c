@@ -44,6 +44,16 @@ static PVOID LokipOriginalToolStatusContext = NULL;
 static BOOLEAN LokipFilterShowParentsEnabled = TRUE;
 static BOOLEAN LokipLanguageVietnamese = TRUE;
 
+#define LOKI_TOOLBAR_CLASS L"LokiScannerToolbarHost"
+#define LOKI_TOOLBAR_BAND_ID 0x4C4B
+#define LOKI_TB_CMD_OPEN 1
+
+static HWND LokipToolbarHostHandle = NULL;
+static HWND LokipToolbarHandle = NULL;
+static HIMAGELIST LokipToolbarImageList = NULL;
+static BOOLEAN LokipToolbarClassRegistered = FALSE;
+static volatile LONG LokipToolbarEnsurePending = 0;
+
 BOOLEAN LokiIsVietnamese(
     VOID
     )
@@ -491,6 +501,379 @@ VOID LokiNotifyScanStateChanged(
         SystemInformer_Invoke(LokipInvalidateProcessTreeInvoke, NULL);
 }
 
+static VOID LokipShowToolbarDropdownMenu(
+    _In_ HWND HostWindow,
+    _In_ POINT ScreenPt
+    )
+{
+    HWND mainWnd = SystemInformer_GetWindowHandle();
+    PPH_EMENU menu = PhCreateEMenu();
+    PPH_EMENU_ITEM picked;
+
+    PhInsertEMenuItem(menu, PhCreateEMenuItem(0, MENUITEM_LOKI_SCANNER,
+        LOKI_STR(L"Open &Loki Scanner...", L"Mở &Loki Scanner..."), NULL, NULL), ULONG_MAX);
+    PhInsertEMenuItem(menu, PhCreateEMenuItem(0, MENUITEM_LOKI_QUICK_SCAN,
+        LOKI_STR(L"&Scan All Processes Now", L"&Quét tất cả tiến trình ngay"), NULL, NULL), ULONG_MAX);
+    PhInsertEMenuItem(menu, PhCreateEMenuItem(0, MENUITEM_LOKI_ANOMALY_SCAN,
+        LOKI_STR(L"Check &Anomalies Now (incl. RWX)", L"Kiểm tra &Bất thường ngay (gồm RWX)"), NULL, NULL), ULONG_MAX);
+    PhInsertEMenuItem(menu, PhCreateEMenuSeparator(), ULONG_MAX);
+    PhInsertEMenuItem(menu, PhCreateEMenuItem(0, MENUITEM_LOKI_SYSMON,
+        LOKI_STR(L"Sysmon &Logs...", L"Đọc log &Sysmon..."), NULL, NULL), ULONG_MAX);
+    PhInsertEMenuItem(menu, PhCreateEMenuItem(0, MENUITEM_LOKI_TIMELINE,
+        LOKI_STR(L"Activity &Timeline...", L"&Lịch sử hoạt động (Timeline)..."), NULL, NULL), ULONG_MAX);
+    PhInsertEMenuItem(menu, PhCreateEMenuItem(0, MENUITEM_LOKI_PERSISTENCE,
+        LOKI_STR(L"&Persistence / Autoruns...", L"Tự &khởi động (Autoruns)..."), NULL, NULL), ULONG_MAX);
+    PhInsertEMenuItem(menu, PhCreateEMenuItem(0, MENUITEM_LOKI_NETINTEL,
+        LOKI_STR(L"&Network Threat Intel...", L"&Tình báo Mạng (GeoIP / Intel)..."), NULL, NULL), ULONG_MAX);
+    PhInsertEMenuItem(menu, PhCreateEMenuItem(0, MENUITEM_LOKI_DEFENSE,
+        LOKI_STR(L"&Server Surface & Module Audit...", L"&Kiểm tra Bề mặt & Module Máy chủ..."), NULL, NULL), ULONG_MAX);
+    PhInsertEMenuItem(menu, PhCreateEMenuSeparator(), ULONG_MAX);
+    PhInsertEMenuItem(menu, PhCreateEMenuItem(0, MENUITEM_LOKI_QUARANTINE,
+        LOKI_STR(L"&Quarantine Manager...", L"Quản lý &Cách ly (Quarantine)..."), NULL, NULL), ULONG_MAX);
+    PhInsertEMenuItem(menu, PhCreateEMenuItem(0, MENUITEM_LOKI_DFIR_BUNDLE,
+        LOKI_STR(L"Export DFIR Evidence &Bundle...", L"Xuất &gói chứng cứ DFIR..."), NULL, NULL), ULONG_MAX);
+
+    picked = PhShowEMenu(menu, HostWindow, PH_EMENU_SHOW_LEFTRIGHT, PH_ALIGN_LEFT | PH_ALIGN_TOP, ScreenPt.x, ScreenPt.y);
+    if (picked)
+    {
+        switch (picked->Id)
+        {
+        case MENUITEM_LOKI_SCANNER:
+            LokiShowScannerDialog(mainWnd, FALSE, NULL);
+            break;
+        case MENUITEM_LOKI_QUICK_SCAN:
+            LokiShowScannerDialog(mainWnd, TRUE, NULL);
+            break;
+        case MENUITEM_LOKI_ANOMALY_SCAN:
+            LokiAnomalyRunCheck(TRUE);
+            LokiShowScannerDialog(mainWnd, FALSE, NULL);
+            break;
+        case MENUITEM_LOKI_SYSMON:
+            LokiSysmonShowDialog(mainWnd, NULL);
+            break;
+        case MENUITEM_LOKI_TIMELINE:
+            LokiTimelineShowDialog(mainWnd, NULL);
+            break;
+        case MENUITEM_LOKI_PERSISTENCE:
+            LokiPersistenceShowDialog(mainWnd);
+            break;
+        case MENUITEM_LOKI_NETINTEL:
+            LokiNetIntelShowDialog(mainWnd, NULL);
+            break;
+        case MENUITEM_LOKI_DEFENSE:
+            LokiDefenseShowDialog(mainWnd, NULL);
+            break;
+        case MENUITEM_LOKI_QUARANTINE:
+            LokiQuarantineShowDialog(mainWnd);
+            break;
+        case MENUITEM_LOKI_DFIR_BUNDLE:
+            LokiExportDfirBundleDialog(mainWnd, NULL, NULL, NULL);
+            break;
+        }
+    }
+
+    PhDestroyEMenu(menu);
+}
+
+static LRESULT CALLBACK LokipToolbarHostWndProc(
+    _In_ HWND WindowHandle,
+    _In_ UINT WindowMessage,
+    _In_ WPARAM wParam,
+    _In_ LPARAM lParam
+    )
+{
+    switch (WindowMessage)
+    {
+    case WM_SIZE:
+        if (LokipToolbarHandle)
+            MoveWindow(LokipToolbarHandle, 0, 0, LOWORD(lParam), HIWORD(lParam), TRUE);
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wParam) == LOKI_TB_CMD_OPEN)
+        {
+            LokiShowScannerDialog(SystemInformer_GetWindowHandle(), FALSE, NULL);
+            return 0;
+        }
+        break;
+    case WM_NOTIFY:
+        {
+            LPNMHDR hdr = (LPNMHDR)lParam;
+            if (LokipToolbarHandle && hdr->hwndFrom == LokipToolbarHandle)
+            {
+                switch (hdr->code)
+                {
+                case TBN_DROPDOWN:
+                    {
+                        LPNMTOOLBARW nmtb = (LPNMTOOLBARW)lParam;
+                        RECT rc = nmtb->rcButton;
+                        POINT pt;
+                        MapWindowRect(LokipToolbarHandle, HWND_DESKTOP, &rc);
+                        pt.x = rc.left;
+                        pt.y = rc.bottom;
+                        LokipShowToolbarDropdownMenu(WindowHandle, pt);
+                        return TBDDRET_DEFAULT;
+                    }
+                case NM_RCLICK:
+                    {
+                        POINT pt;
+                        GetCursorPos(&pt);
+                        LokipShowToolbarDropdownMenu(WindowHandle, pt);
+                        return TRUE;
+                    }
+                case NM_CUSTOMDRAW:
+                    if (PhGetIntegerSetting(SETTING_ENABLE_THEME_SUPPORT))
+                        return PhThemeWindowDrawToolbar((LPNMTBCUSTOMDRAW)lParam);
+                    break;
+                }
+            }
+            else if (hdr->code == TTN_GETDISPINFOW)
+            {
+                LPNMTTDISPINFOW ttdi = (LPNMTTDISPINFOW)lParam;
+                if (ttdi->hdr.idFrom == LOKI_TB_CMD_OPEN)
+                {
+                    ttdi->lpszText = L"Loki Scanner (Click: Open | Arrow: Sysmon / Tools)";
+                    return 0;
+                }
+            }
+        }
+        break;
+    }
+
+    return DefWindowProcW(WindowHandle, WindowMessage, wParam, lParam);
+}
+
+static VOID LokipDestroyToolbarBand(
+    VOID
+    )
+{
+    if (LokipToolbarHandle)
+    {
+        DestroyWindow(LokipToolbarHandle);
+        LokipToolbarHandle = NULL;
+    }
+
+    if (LokipToolbarHostHandle)
+    {
+        HWND parent = GetParent(LokipToolbarHostHandle);
+        if (parent)
+        {
+            ULONG count = (ULONG)SendMessageW(parent, RB_GETBANDCOUNT, 0, 0);
+            for (ULONG i = 0; i < count; i++)
+            {
+                REBARBANDINFOW rbbi = { sizeof(REBARBANDINFOW), RBBIM_ID };
+                if (SendMessageW(parent, RB_GETBANDINFOW, i, (LPARAM)&rbbi) && rbbi.wID == LOKI_TOOLBAR_BAND_ID)
+                {
+                    SendMessageW(parent, RB_DELETEBAND, i, 0);
+                    break;
+                }
+            }
+        }
+
+        DestroyWindow(LokipToolbarHostHandle);
+        LokipToolbarHostHandle = NULL;
+    }
+
+    if (LokipToolbarImageList)
+    {
+        PhImageListDestroy(LokipToolbarImageList);
+        LokipToolbarImageList = NULL;
+    }
+
+    if (LokipToolbarClassRegistered)
+    {
+        UnregisterClassW(LOKI_TOOLBAR_CLASS, PluginInstance->DllBase);
+        LokipToolbarClassRegistered = FALSE;
+    }
+}
+
+static VOID LokipEnsureToolbarBandOnUiThread(
+    VOID
+    )
+{
+    HWND mainWnd = SystemInformer_GetWindowHandle();
+    HWND rebarWnd;
+    ULONG bandCount;
+    ULONG insertIndex = ULONG_MAX;
+    LONG bandHeight = 0;
+    LONG dpiValue;
+    LONG iconSize;
+    HICON icon;
+    TBBUTTON btn;
+    SIZE idealSize = { 0, 0 };
+    ULONG btnSize;
+    REBARBANDINFOW rbbi;
+
+    if (!mainWnd)
+        return;
+
+    rebarWnd = FindWindowExW(mainWnd, NULL, REBARCLASSNAMEW, NULL);
+    if (!rebarWnd)
+        return;
+
+    if (LokipToolbarHostHandle && IsWindow(LokipToolbarHostHandle) && GetParent(LokipToolbarHostHandle) == rebarWnd)
+        return;
+
+    if (LokipToolbarHostHandle)
+        LokipDestroyToolbarBand();
+
+    bandCount = (ULONG)SendMessageW(rebarWnd, RB_GETBANDCOUNT, 0, 0);
+    if (bandCount == 0)
+        return;
+
+    for (ULONG i = 0; i < bandCount; i++)
+    {
+        REBARBANDINFOW info = { sizeof(REBARBANDINFOW), RBBIM_CHILD | RBBIM_CHILDSIZE | RBBIM_ID };
+        if (SendMessageW(rebarWnd, RB_GETBANDINFOW, i, (LPARAM)&info))
+        {
+            if (info.wID == LOKI_TOOLBAR_BAND_ID)
+                return;
+
+            if (info.hwndChild)
+            {
+                WCHAR cls[64];
+                if (GetClassNameW(info.hwndChild, cls, RTL_NUMBER_OF(cls)) > 0 &&
+                    _wcsicmp(cls, TOOLBARCLASSNAMEW) == 0 &&
+                    SendMessageW(info.hwndChild, TB_BUTTONCOUNT, 0, 0) > 0)
+                {
+                    // Match the main ToolBar band (if MenuBar is band 0, ToolBar is the later ToolbarWindow32)
+                    insertIndex = i + 1;
+                    bandHeight = info.cyChild > 0 ? (LONG)info.cyChild : (LONG)info.cyMinChild;
+                }
+            }
+        }
+    }
+
+    if (insertIndex == ULONG_MAX)
+        insertIndex = 1;
+
+    if (!LokipToolbarClassRegistered)
+    {
+        WNDCLASSEXW wc = { 0 };
+        wc.cbSize = sizeof(WNDCLASSEXW);
+        wc.lpfnWndProc = LokipToolbarHostWndProc;
+        wc.hInstance = PluginInstance->DllBase;
+        wc.lpszClassName = LOKI_TOOLBAR_CLASS;
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        if (RegisterClassExW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS)
+            LokipToolbarClassRegistered = TRUE;
+    }
+
+    dpiValue = PhGetWindowDpi(rebarWnd);
+    if (bandHeight <= 0)
+        bandHeight = MulDiv(24, dpiValue, 96);
+
+    LokipToolbarHostHandle = CreateWindowExW(
+        0,
+        LOKI_TOOLBAR_CLASS,
+        NULL,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+        0, 0, 72, bandHeight,
+        rebarWnd,
+        NULL,
+        PluginInstance->DllBase,
+        NULL
+        );
+    if (!LokipToolbarHostHandle)
+        return;
+
+    LokipToolbarHandle = CreateWindowExW(
+        0,
+        TOOLBARCLASSNAMEW,
+        NULL,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN |
+        CCS_NORESIZE | CCS_NOPARENTALIGN | CCS_NODIVIDER |
+        TBSTYLE_FLAT | TBSTYLE_LIST | TBSTYLE_TRANSPARENT | TBSTYLE_TOOLTIPS | TBSTYLE_AUTOSIZE,
+        0, 0, 72, bandHeight,
+        LokipToolbarHostHandle,
+        NULL,
+        NULL,
+        NULL
+        );
+    if (!LokipToolbarHandle)
+    {
+        LokipDestroyToolbarBand();
+        return;
+    }
+
+    SendMessageW(LokipToolbarHandle, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
+    SendMessageW(LokipToolbarHandle, TB_SETEXTENDEDSTYLE, 0,
+        TBSTYLE_EX_DOUBLEBUFFER | TBSTYLE_EX_MIXEDBUTTONS | TBSTYLE_EX_DRAWDDARROWS);
+    {
+        HFONT font = SystemInformer_GetFont();
+        if (font)
+            SetWindowFont(LokipToolbarHandle, font, FALSE);
+    }
+
+    iconSize = PhGetSystemMetrics(SM_CXSMICON, dpiValue);
+    if (iconSize <= 0)
+        iconSize = 16;
+
+    LokipToolbarImageList = PhImageListCreate(iconSize, iconSize, ILC_MASK | ILC_COLOR32, 2, 2);
+    icon = PhLoadIcon(PluginInstance->DllBase, MAKEINTRESOURCEW(IDI_LOKI_ICON), 0, iconSize, iconSize, dpiValue);
+    if (!icon)
+        icon = (HICON)LoadImageW(PluginInstance->DllBase, MAKEINTRESOURCEW(IDI_LOKI_ICON), IMAGE_ICON, iconSize, iconSize, LR_DEFAULTCOLOR);
+    if (icon)
+    {
+        PhImageListAddIcon(LokipToolbarImageList, icon);
+        DestroyIcon(icon);
+    }
+
+    SendMessageW(LokipToolbarHandle, TB_SETIMAGELIST, 0, (LPARAM)LokipToolbarImageList);
+
+    memset(&btn, 0, sizeof(btn));
+    btn.iBitmap = 0;
+    btn.idCommand = LOKI_TB_CMD_OPEN;
+    btn.fsState = TBSTATE_ENABLED;
+    btn.fsStyle = BTNS_BUTTON | BTNS_AUTOSIZE | BTNS_SHOWTEXT | BTNS_DROPDOWN;
+    btn.iString = (INT_PTR)L"Loki";
+
+    SendMessageW(LokipToolbarHandle, TB_ADDBUTTONSW, 1, (LPARAM)&btn);
+    SendMessageW(LokipToolbarHandle, TB_AUTOSIZE, 0, 0);
+
+    btnSize = (ULONG)SendMessageW(LokipToolbarHandle, TB_GETBUTTONSIZE, 0, 0);
+    SendMessageW(LokipToolbarHandle, TB_GETIDEALSIZE, FALSE, (LPARAM)&idealSize);
+    if (idealSize.cx <= 0)
+        idealSize.cx = LOWORD(btnSize) + 8;
+
+    SendMessageW(LokipToolbarHandle, TB_SETBUTTONSIZE, 0, MAKELPARAM(0, bandHeight));
+    MoveWindow(LokipToolbarHostHandle, 0, 0, idealSize.cx + 4, bandHeight, FALSE);
+    MoveWindow(LokipToolbarHandle, 0, 0, idealSize.cx + 4, bandHeight, FALSE);
+
+    PhInitializeWindowTheme(LokipToolbarHostHandle, !!PhGetIntegerSetting(SETTING_ENABLE_THEME_SUPPORT));
+
+    memset(&rbbi, 0, sizeof(rbbi));
+    rbbi.cbSize = sizeof(REBARBANDINFOW);
+    rbbi.fMask = RBBIM_STYLE | RBBIM_CHILD | RBBIM_CHILDSIZE | RBBIM_SIZE | RBBIM_IDEALSIZE | RBBIM_ID;
+    rbbi.fStyle = RBBS_NOGRIPPER | RBBS_FIXEDSIZE;
+    rbbi.hwndChild = LokipToolbarHostHandle;
+    rbbi.cxMinChild = idealSize.cx + 4;
+    rbbi.cyMinChild = bandHeight;
+    rbbi.cyChild = bandHeight;
+    rbbi.cyMaxChild = bandHeight;
+    rbbi.cx = idealSize.cx + 4;
+    rbbi.cxIdeal = idealSize.cx + 4;
+    rbbi.wID = LOKI_TOOLBAR_BAND_ID;
+
+    if (SendMessageW(rebarWnd, RB_INSERTBANDW, insertIndex, (LPARAM)&rbbi))
+    {
+        SendMessageW(rebarWnd, WM_SIZE, 0, 0);
+        SystemInformer_InvalidateLayoutPadding();
+    }
+    else
+    {
+        LokipDestroyToolbarBand();
+    }
+}
+
+static VOID NTAPI LokipEnsureToolbarBandInvoke(
+    _In_ PVOID Parameter
+    )
+{
+    InterlockedExchange(&LokipToolbarEnsurePending, 0);
+    LokipEnsureToolbarBandOnUiThread();
+}
+
 _Function_class_(PH_CALLBACK_FUNCTION)
 static VOID NTAPI LoadCallback(
     _In_ PVOID Parameter,
@@ -504,6 +887,8 @@ static VOID NTAPI LoadCallback(
     LokiTimelineInitialize();
     LokiAnomalyInitialize();
     LokiNetIntelInitialize();
+    LokiSysmonInitialize();
+    LokiDefenseInitialize();
     if (!LokipVehHandle)
         LokipVehHandle = AddVectoredExceptionHandler(1, LokipVectoredExceptionHandler);
 }
@@ -520,6 +905,9 @@ static VOID NTAPI UnloadCallback(
         LokipVehHandle = NULL;
     }
     LokipRestoreToolStatusFilterHook();
+    LokipDestroyToolbarBand();
+    LokiDefenseUninitialize();
+    LokiSysmonUninitialize();
     LokiNetIntelUninitialize();
     LokiAnomalyUninitialize();
     LokiTimelineUninitialize();
@@ -533,6 +921,7 @@ static VOID NTAPI MainWindowShowingCallback(
     )
 {
     LokipEnsureToolStatusFilterHook();
+    LokipEnsureToolbarBandOnUiThread();
 
     if (LokipFilterShowParentsEnabled &&
         LokipToolStatusInterface &&
@@ -541,6 +930,58 @@ static VOID NTAPI MainWindowShowingCallback(
     {
         PhApplyTreeNewFilters(PhGetFilterSupportProcessTreeList());
     }
+}
+
+static BOOLEAN LokipQueryCombinedProcessSummary(
+    _In_ PPH_PROCESS_ITEM ProcessItem,
+    _Out_ PLOKI_SEVERITY MaxSeverity,
+    _Out_opt_ PPH_STRING *SummaryText
+    )
+{
+    LOKI_SEVERITY baseSev = LokiSeverityNone;
+    PPH_STRING baseSum = NULL;
+    LOKI_SEVERITY smSev = LokiSeverityNone;
+    PPH_STRING smSum = NULL;
+    BOOLEAN hasBase;
+    BOOLEAN hasSm;
+
+    hasBase = LokiQueryProcessSummary(ProcessItem, &baseSev, SummaryText ? &baseSum : NULL);
+    hasSm = LokiSysmonQueryProcessAlertSummary(ProcessItem, &smSev, SummaryText ? &smSum : NULL);
+
+    if (!hasBase && !hasSm)
+    {
+        *MaxSeverity = LokiSeverityNone;
+        if (SummaryText)
+            *SummaryText = NULL;
+        return FALSE;
+    }
+
+    if (hasSm && (!hasBase || smSev > baseSev))
+        *MaxSeverity = smSev;
+    else
+        *MaxSeverity = baseSev;
+
+    if (SummaryText)
+    {
+        if (hasBase && hasSm && baseSum && smSum)
+        {
+            *SummaryText = PhFormatString(L"%s | %s", baseSum->Buffer, smSum->Buffer);
+            PhDereferenceObject(baseSum);
+            PhDereferenceObject(smSum);
+        }
+        else if (hasBase && baseSum)
+        {
+            *SummaryText = baseSum;
+            PhClearReference(&smSum);
+        }
+        else
+        {
+            *SummaryText = smSum;
+            PhClearReference(&baseSum);
+        }
+    }
+
+    return TRUE;
 }
 
 _Function_class_(PH_CALLBACK_FUNCTION)
@@ -553,10 +994,19 @@ static VOID NTAPI ProcessesUpdatedCallback(
 
     LOKI_TRACE("ProcessesUpdatedCallback");
     LokipEnsureToolStatusFilterHook();
+    if (!LokipToolbarHostHandle && SystemInformer_GetWindowHandle() &&
+        InterlockedCompareExchange(&LokipToolbarEnsurePending, 1, 0) == 0)
+    {
+        SystemInformer_Invoke(LokipEnsureToolbarBandInvoke, NULL);
+    }
     LOKI_TRACE("TimelineRefresh");
     LokiTimelineRefreshActiveProcesses();
     LOKI_TRACE("AnomalyRunCheck");
     LokiAnomalyRunCheck(FALSE);
+    LOKI_TRACE("SysmonTickWatcher");
+    LokiSysmonTickWatcher();
+    LOKI_TRACE("ScannerTickScheduler");
+    LokiScannerTickScheduler();
     LOKI_TRACE("ProcessesUpdatedDone");
 
     if (!LokipFilterShowParentsEnabled ||
@@ -625,10 +1075,19 @@ static VOID NTAPI MainMenuInitializingCallback(
     PhInsertEMenuItem(lokiMenuItem, PhCreateEMenuSeparator(), ULONG_MAX);
     PhInsertEMenuItem(lokiMenuItem, PhPluginCreateEMenuItem(PluginInstance, 0, MENUITEM_LOKI_TIMELINE,
         LOKI_STR(L"Activity &Timeline...", L"&Lịch sử hoạt động (Timeline)..."), NULL), ULONG_MAX);
+    PhInsertEMenuItem(lokiMenuItem, PhPluginCreateEMenuItem(PluginInstance, 0, MENUITEM_LOKI_SYSMON,
+        LOKI_STR(L"Sysmon &Logs...", L"Đọc log &Sysmon..."), NULL), ULONG_MAX);
     PhInsertEMenuItem(lokiMenuItem, PhPluginCreateEMenuItem(PluginInstance, 0, MENUITEM_LOKI_PERSISTENCE,
         LOKI_STR(L"&Persistence / Autoruns...", L"Tự &khởi động (Autoruns)..."), NULL), ULONG_MAX);
     PhInsertEMenuItem(lokiMenuItem, PhPluginCreateEMenuItem(PluginInstance, 0, MENUITEM_LOKI_NETINTEL,
         LOKI_STR(L"&Network Threat Intel...", L"&Tình báo Mạng (GeoIP / Intel)..."), NULL), ULONG_MAX);
+    PhInsertEMenuItem(lokiMenuItem, PhPluginCreateEMenuItem(PluginInstance, 0, MENUITEM_LOKI_DEFENSE,
+        LOKI_STR(L"&Server Surface & Module Audit...", L"&Kiểm tra Bề mặt & Module Máy chủ..."), NULL), ULONG_MAX);
+    PhInsertEMenuItem(lokiMenuItem, PhCreateEMenuSeparator(), ULONG_MAX);
+    PhInsertEMenuItem(lokiMenuItem, PhPluginCreateEMenuItem(PluginInstance, 0, MENUITEM_LOKI_QUARANTINE,
+        LOKI_STR(L"&Quarantine Manager...", L"Quản lý &Cách ly (Quarantine)..."), NULL), ULONG_MAX);
+    PhInsertEMenuItem(lokiMenuItem, PhPluginCreateEMenuItem(PluginInstance, 0, MENUITEM_LOKI_DFIR_BUNDLE,
+        LOKI_STR(L"Export DFIR Evidence &Bundle...", L"Xuất &gói chứng cứ DFIR..."), NULL), ULONG_MAX);
     PhInsertEMenuItem(lokiMenuItem, PhCreateEMenuSeparator(), ULONG_MAX);
     {
         PPH_EMENU_ITEM parentFilterItem = PhPluginCreateEMenuItem(
@@ -680,7 +1139,7 @@ static VOID NTAPI ProcessMenuInitializingCallback(
     if (menuInfo->u.Process.NumberOfProcesses == 1)
     {
         processItem = menuInfo->u.Process.Processes[0];
-        LokiQueryProcessSummary(processItem, &severity, &summary);
+        LokipQueryCombinedProcessSummary(processItem, &severity, &summary);
         if (!PhIsNullOrEmptyString(processItem->FileName))
         {
             PPH_STRING win32Path = LokiNtPathToWin32Path(processItem->FileName);
@@ -722,11 +1181,37 @@ static VOID NTAPI ProcessMenuInitializingCallback(
         PhSetDisabledEMenuItem(isolateItem);
 
     PhInsertEMenuItem(lokiSubMenu, inspectItem, ULONG_MAX);
-    PhInsertEMenuItem(lokiSubMenu, isolateItem, ULONG_MAX);
-    PhInsertEMenuItem(lokiSubMenu, PhPluginCreateEMenuItem(PluginInstance, 0, MENUITEM_LOKI_PROCESS_REPORT,
-        LOKI_STR(L"Export Incident Report (HTML)...", L"Xuất báo cáo sự cố (HTML)..."), processItem), ULONG_MAX);
+    {
+        PPH_EMENU_ITEM singleScanItem = PhPluginCreateEMenuItem(PluginInstance, 0, MENUITEM_LOKI_SCAN_SINGLE_PROC,
+            LOKI_STR(L"Scan Target Folder Only (Loki)", L"Quét riêng thư mục tiến trình (Loki)"), processItem);
+        PPH_EMENU_ITEM dumpFullItem = PhPluginCreateEMenuItem(PluginInstance, 0, MENUITEM_LOKI_DUMP_FULL,
+            LOKI_STR(L"Dump Process Memory (Full Minidump)...", L"Dump bộ nhớ Tiến trình (Minidump)..."), processItem);
+        PPH_EMENU_ITEM dumpRwxItem = PhPluginCreateEMenuItem(PluginInstance, 0, MENUITEM_LOKI_DUMP_RWX,
+            LOKI_STR(L"Dump Private RWX / Shellcode Regions...", L"Dump vùng nhớ RWX / Shellcode..."), processItem);
+
+        if (!processItem || PhIsNullOrEmptyString(processItem->FileName))
+            PhSetDisabledEMenuItem(singleScanItem);
+        if (!processItem || !processItem->ProcessId)
+        {
+            PhSetDisabledEMenuItem(dumpFullItem);
+            PhSetDisabledEMenuItem(dumpRwxItem);
+        }
+
+        PhInsertEMenuItem(lokiSubMenu, singleScanItem, ULONG_MAX);
+        PhInsertEMenuItem(lokiSubMenu, isolateItem, ULONG_MAX);
+        PhInsertEMenuItem(lokiSubMenu, PhCreateEMenuSeparator(), ULONG_MAX);
+        PhInsertEMenuItem(lokiSubMenu, dumpFullItem, ULONG_MAX);
+        PhInsertEMenuItem(lokiSubMenu, dumpRwxItem, ULONG_MAX);
+        PhInsertEMenuItem(lokiSubMenu, PhPluginCreateEMenuItem(PluginInstance, 0, MENUITEM_LOKI_PROCESS_REPORT,
+            LOKI_STR(L"Export Incident Report (HTML)...", L"Xuất báo cáo sự cố (HTML)..."), processItem), ULONG_MAX);
+        PhInsertEMenuItem(lokiSubMenu, PhPluginCreateEMenuItem(PluginInstance, 0, MENUITEM_LOKI_DFIR_BUNDLE,
+            LOKI_STR(L"Export DFIR Evidence Bundle...", L"Xuất gói chứng cứ DFIR..."), processItem), ULONG_MAX);
+    }
+    PhInsertEMenuItem(lokiSubMenu, PhCreateEMenuSeparator(), ULONG_MAX);
     PhInsertEMenuItem(lokiSubMenu, PhPluginCreateEMenuItem(PluginInstance, 0, MENUITEM_LOKI_PROCESS_TIMELINE,
         LOKI_STR(L"View in Activity Timeline...", L"Xem trong Lịch sử hoạt động..."), processItem), ULONG_MAX);
+    PhInsertEMenuItem(lokiSubMenu, PhPluginCreateEMenuItem(PluginInstance, 0, MENUITEM_LOKI_PROCESS_SYSMON,
+        LOKI_STR(L"View Sysmon Logs for Process...", L"Xem log Sysmon của tiến trình..."), processItem), ULONG_MAX);
 
     if ((menuItem = PhFindEMenuItem(menuInfo->Menu, 0, NULL, PHAPP_ID_PROCESS_SEARCHONLINE)))
     {
@@ -835,11 +1320,89 @@ static VOID NTAPI MenuItemCallback(
     case MENUITEM_LOKI_TIMELINE:
         LokiTimelineShowDialog(menuItem->OwnerWindow, NULL);
         break;
+    case MENUITEM_LOKI_SYSMON:
+        LokiSysmonShowDialog(menuItem->OwnerWindow, NULL);
+        break;
     case MENUITEM_LOKI_PERSISTENCE:
         LokiPersistenceShowDialog(menuItem->OwnerWindow);
         break;
     case MENUITEM_LOKI_NETINTEL:
         LokiNetIntelShowDialog(menuItem->OwnerWindow, NULL);
+        break;
+    case MENUITEM_LOKI_DEFENSE:
+        LokiDefenseShowDialog(menuItem->OwnerWindow, NULL);
+        break;
+    case MENUITEM_LOKI_QUARANTINE:
+        LokiQuarantineShowDialog(menuItem->OwnerWindow);
+        break;
+    case MENUITEM_LOKI_DFIR_BUNDLE:
+        {
+            PPH_PROCESS_ITEM proc = menuItem->Context;
+            PPH_STRING win32Path = (proc && !PhIsNullOrEmptyString(proc->FileName)) ? LokiNtPathToWin32Path(proc->FileName) : NULL;
+            LokiExportDfirBundleDialog(
+                menuItem->OwnerWindow,
+                proc ? proc->ProcessId : NULL,
+                proc && proc->ProcessName ? proc->ProcessName->Buffer : NULL,
+                win32Path ? win32Path->Buffer : NULL
+                );
+            PhClearReference(&win32Path);
+        }
+        break;
+    case MENUITEM_LOKI_SCAN_SINGLE_PROC:
+        {
+            PPH_PROCESS_ITEM proc = menuItem->Context;
+            PPH_STRING win32Path = (proc && !PhIsNullOrEmptyString(proc->FileName)) ? LokiNtPathToWin32Path(proc->FileName) : NULL;
+            PPH_STRING dir = win32Path ? PhGetBaseDirectory(win32Path) : NULL;
+            PPH_STRING err = NULL;
+            PhClearReference(&win32Path);
+            if (!PhIsNullOrEmptyString(dir))
+            {
+                if (!LokiStartSingleTargetScan(NULL, dir->Buffer, &err))
+                {
+                    if (err)
+                    {
+                        PhShowError2(menuItem->OwnerWindow, L"Loki Scanner", L"%s", err->Buffer);
+                        PhDereferenceObject(err);
+                    }
+                }
+                else
+                {
+                    LokiShowScannerDialog(menuItem->OwnerWindow, FALSE,
+                        (proc && proc->ProcessName) ? proc->ProcessName->Buffer : NULL);
+                }
+            }
+            PhClearReference(&dir);
+        }
+        break;
+    case MENUITEM_LOKI_DUMP_FULL:
+    case MENUITEM_LOKI_DUMP_RWX:
+        {
+            PPH_PROCESS_ITEM proc = menuItem->Context;
+            if (proc && proc->ProcessId)
+            {
+                LokiDumpProcessMemoryDialog(
+                    menuItem->OwnerWindow,
+                    proc->ProcessId,
+                    proc->ProcessName ? proc->ProcessName->Buffer : L"process",
+                    menuItem->Id == MENUITEM_LOKI_DUMP_RWX
+                    );
+            }
+        }
+        break;
+    case MENUITEM_LOKI_PROCESS_SYSMON:
+        {
+            PPH_PROCESS_ITEM proc = menuItem->Context;
+            WCHAR pidBuf[32];
+            if (proc)
+            {
+                swprintf_s(pidBuf, RTL_NUMBER_OF(pidBuf), L"%lu", HandleToUlong(proc->ProcessId));
+                LokiSysmonShowDialog(menuItem->OwnerWindow, pidBuf);
+            }
+            else
+            {
+                LokiSysmonShowDialog(menuItem->OwnerWindow, NULL);
+            }
+        }
         break;
     case MENUITEM_LOKI_PROCESS_TIMELINE:
         {
@@ -1220,7 +1783,7 @@ static VOID NTAPI GetProcessHighlightingColorCallback(
 
     processItem = (PPH_PROCESS_ITEM)getHighlightingColor->Parameter;
 
-    if (LokiQueryProcessSummary(processItem, &severity, NULL))
+    if (LokipQueryCombinedProcessSummary(processItem, &severity, NULL))
     {
         if (severity == LokiSeverityAlert)
         {
@@ -1253,7 +1816,7 @@ static VOID NTAPI GetProcessTooltipTextCallback(
     if (!processItem)
         return;
 
-    if (LokiQueryProcessSummary(processItem, &severity, &summary) && summary)
+    if (LokipQueryCombinedProcessSummary(processItem, &severity, &summary) && summary)
     {
         PhAppendFormatStringBuilder(tooltipText->StringBuilder, L"Loki Scanner: %s\n", summary->Buffer);
         PhDereferenceObject(summary);
@@ -1327,6 +1890,17 @@ LOGICAL DllMain(
                 { StringSettingType, SETTING_NAME_VT_API_KEY, L"" },
                 { StringSettingType, SETTING_NAME_ABUSEIPDB_KEY, L"" },
                 { IntegerSettingType, SETTING_NAME_LANGUAGE, L"1" }, // 0=English, 1=Tiếng Việt
+                { StringSettingType, SETTING_NAME_SYSMON_SOURCE, L"" },
+                { IntegerSettingType, SETTING_NAME_SYSMON_MAX_EVENTS, L"1000" },
+                { IntegerSettingType, SETTING_NAME_SYSMON_WATCH, L"1" },
+                { StringSettingType, SETTING_NAME_CUSTOM_IOC_FILE, L"" },
+                { StringSettingType, SETTING_NAME_QUARANTINE_DIR, L"" },
+                { IntegerSettingType, SETTING_NAME_SCHEDULE_HOURS, L"0" },
+                { IntegerSettingType, SETTING_NAME_AUTO_SCAN_ON_ALERT, L"0" },
+                { IntegerSettingType, SETTING_NAME_AUTO_SUSPEND_ON_ALERT, L"0" },
+                { IntegerSettingType, SETTING_NAME_ANOMALY_DLLS, L"1" },
+                { StringSettingType, SETTING_NAME_WEBHOOK_URL, L"" },
+                { StringSettingType, SETTING_NAME_SYSLOG_SERVER, L"" },
                 { IntegerPairSettingType, SETTING_NAME_WINDOW_POSITION, L"0,0" },
                 { ScalableIntegerPairSettingType, SETTING_NAME_WINDOW_SIZE, L"@96|980,600" },
                 { StringSettingType, SETTING_NAME_LISTVIEW_COLUMNS, L"" },

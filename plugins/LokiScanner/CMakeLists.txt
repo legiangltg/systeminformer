@@ -13,11 +13,13 @@ source_group("Header Files" FILES ${HEADERS})
 set(RESOURCES
     "version.rc"
     "LokiScanner.rc"
+    "loki.ico"
 )
 source_group("Resource Files" FILES ${RESOURCES})
 
 set(SOURCES
     "anomaly.c"
+    "defense.c"
     "dialog.c"
     "main.c"
     "mitigation.c"
@@ -25,6 +27,7 @@ set(SOURCES
     "options.c"
     "persistence.c"
     "scanner.c"
+    "sysmon.c"
     "timeline.c"
 )
 source_group("Source Files" FILES ${SOURCES})

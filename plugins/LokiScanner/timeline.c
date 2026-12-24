@@ -10,6 +10,7 @@
  */
 
 #include "lokiscanner.h"
+#include <stdlib.h>
 
 #define LOKI_MAX_TIMELINE_EVENTS 8000
 
@@ -32,6 +33,8 @@ typedef struct _LOKI_TIMELINE_DLG_CONTEXT
     ULONG TypeFilter;
     PPH_STRING FilterText;
     BOOLEAN Paused;
+    LONG SortColumn;
+    BOOLEAN SortDescending;
 } LOKI_TIMELINE_DLG_CONTEXT, *PLOKI_TIMELINE_DLG_CONTEXT;
 
 static PH_QUEUED_LOCK LokiTimelineLock = PH_QUEUED_LOCK_INIT;
@@ -483,41 +486,293 @@ static PCWSTR LokipTimelineTypeLabel(
     }
 }
 
+static PCWSTR LokipTimelineColText(
+    _In_ PLOKI_TIMELINE_EVENT Event,
+    _In_ ULONG Column,
+    _Out_writes_(BufChars) PWSTR Buf,
+    _In_ ULONG BufChars
+    )
+{
+    switch (Column)
+    {
+    case TL_COL_TIME:
+        return PhGetStringOrEmpty(Event->TimeText);
+    case TL_COL_TYPE:
+        return LokipTimelineTypeLabel(Event->Type);
+    case TL_COL_PID:
+        swprintf_s(Buf, BufChars, L"%lu", HandleToUlong(Event->ProcessId));
+        return Buf;
+    case TL_COL_PPID:
+        if (Event->ParentProcessId)
+            swprintf_s(Buf, BufChars, L"%lu", HandleToUlong(Event->ParentProcessId));
+        else
+            wcscpy_s(Buf, BufChars, L"-");
+        return Buf;
+    case TL_COL_PROCESS:
+        return PhGetStringOrEmpty(Event->ProcessName);
+    case TL_COL_PARENT:
+        return Event->ParentName ? Event->ParentName->Buffer : L"-";
+    case TL_COL_SIGNER:
+        return PhGetStringOrEmpty(Event->SignerText);
+    case TL_COL_DETAILS:
+        return PhGetStringOrEmpty(Event->Details);
+    default:
+        return L"";
+    }
+}
+
+static BOOLEAN LokipTimelineTextContainsI(
+    _In_opt_ PCWSTR Haystack,
+    _In_ PCPH_STRINGREF Needle
+    )
+{
+    PH_STRINGREF hayRef;
+    if (!Haystack || !Haystack[0] || !Needle || Needle->Length == 0)
+        return FALSE;
+    PhInitializeStringRefLongHint(&hayRef, Haystack);
+    return PhFindStringInStringRef(&hayRef, (PPH_STRINGREF)Needle, TRUE) != SIZE_MAX;
+}
+
+static BOOLEAN LokipTimelineEventMatchesToken(
+    _In_ PLOKI_TIMELINE_EVENT Event,
+    _In_ PCPH_STRINGREF Token
+    )
+{
+    WCHAR buf[64];
+    PH_STRINGREF prefix;
+    PH_STRINGREF value;
+
+    if (!Token || Token->Length == 0)
+        return TRUE;
+
+    if (PhSplitStringRefAtChar(Token, L':', &prefix, &value) && value.Length > 0)
+    {
+        LONG targetCol = -1;
+        if (PhEqualStringRef2(&prefix, L"time", TRUE))
+            targetCol = TL_COL_TIME;
+        else if (PhEqualStringRef2(&prefix, L"event", TRUE) || PhEqualStringRef2(&prefix, L"type", TRUE))
+            targetCol = TL_COL_TYPE;
+        else if (PhEqualStringRef2(&prefix, L"pid", TRUE))
+            targetCol = TL_COL_PID;
+        else if (PhEqualStringRef2(&prefix, L"ppid", TRUE))
+            targetCol = TL_COL_PPID;
+        else if (PhEqualStringRef2(&prefix, L"process", TRUE) || PhEqualStringRef2(&prefix, L"proc", TRUE))
+            targetCol = TL_COL_PROCESS;
+        else if (PhEqualStringRef2(&prefix, L"parent", TRUE))
+            targetCol = TL_COL_PARENT;
+        else if (PhEqualStringRef2(&prefix, L"signer", TRUE))
+            targetCol = TL_COL_SIGNER;
+        else if (PhEqualStringRef2(&prefix, L"details", TRUE) || PhEqualStringRef2(&prefix, L"cmd", TRUE) || PhEqualStringRef2(&prefix, L"ip", TRUE))
+            targetCol = TL_COL_DETAILS;
+
+        if (targetCol >= 0)
+            return LokipTimelineTextContainsI(LokipTimelineColText(Event, (ULONG)targetCol, buf, RTL_NUMBER_OF(buf)), &value);
+    }
+
+    swprintf_s(buf, RTL_NUMBER_OF(buf), L"%lu", HandleToUlong(Event->ProcessId));
+    return LokipTimelineTextContainsI(buf, Token) ||
+        LokipTimelineTextContainsI(LokipTimelineTypeLabel(Event->Type), Token) ||
+        (Event->TimeText && PhFindStringInStringRef(&Event->TimeText->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX) ||
+        (Event->ProcessName && PhFindStringInStringRef(&Event->ProcessName->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX) ||
+        (Event->ParentName && PhFindStringInStringRef(&Event->ParentName->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX) ||
+        (Event->FileName && PhFindStringInStringRef(&Event->FileName->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX) ||
+        (Event->Details && PhFindStringInStringRef(&Event->Details->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX) ||
+        (Event->SignerText && PhFindStringInStringRef(&Event->SignerText->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX);
+}
+
 static BOOLEAN LokipTimelineEventMatches(
     _In_ PLOKI_TIMELINE_EVENT Event,
     _In_ ULONG TypeFilter,
     _In_opt_ PPH_STRING FilterText
     )
 {
-    WCHAR pidBuf[32];
-
     if (TypeFilter != 0 && (ULONG)Event->Type != TypeFilter)
         return FALSE;
 
-    if (PhIsNullOrEmptyString(FilterText))
-        return TRUE;
+    if (!PhIsNullOrEmptyString(FilterText))
+    {
+        PH_STRINGREF remaining = FilterText->sr;
+        PH_STRINGREF token;
 
-    swprintf_s(pidBuf, RTL_NUMBER_OF(pidBuf), L"%lu", HandleToUlong(Event->ProcessId));
-    if (wcsstr(pidBuf, FilterText->Buffer))
-        return TRUE;
+        while (remaining.Length != 0)
+        {
+            PhSplitStringRefAtChar(&remaining, L' ', &token, &remaining);
+            if (token.Length == 0)
+                continue;
 
-    if (Event->ProcessName && PhFindStringInStringRef(
-        &Event->ProcessName->sr, &FilterText->sr, TRUE) != SIZE_MAX)
-        return TRUE;
-    if (Event->ParentName && PhFindStringInStringRef(
-        &Event->ParentName->sr, &FilterText->sr, TRUE) != SIZE_MAX)
-        return TRUE;
-    if (Event->FileName && PhFindStringInStringRef(
-        &Event->FileName->sr, &FilterText->sr, TRUE) != SIZE_MAX)
-        return TRUE;
-    if (Event->Details && PhFindStringInStringRef(
-        &Event->Details->sr, &FilterText->sr, TRUE) != SIZE_MAX)
-        return TRUE;
-    if (Event->SignerText && PhFindStringInStringRef(
-        &Event->SignerText->sr, &FilterText->sr, TRUE) != SIZE_MAX)
-        return TRUE;
+            if (token.Buffer[0] == L'!' && token.Length > sizeof(WCHAR))
+            {
+                PH_STRINGREF neg = { token.Length - sizeof(WCHAR), token.Buffer + 1 };
+                if (LokipTimelineEventMatchesToken(Event, &neg))
+                    return FALSE;
+            }
+            else
+            {
+                if (!LokipTimelineEventMatchesToken(Event, &token))
+                    return FALSE;
+            }
+        }
+    }
 
-    return FALSE;
+    return TRUE;
+}
+
+static int __cdecl LokipTimelineCompareEvents(
+    void *ContextPtr,
+    const void *Elem1,
+    const void *Elem2
+    )
+{
+    PLOKI_TIMELINE_DLG_CONTEXT ctx = ContextPtr;
+    PLOKI_TIMELINE_EVENT a = *(PLOKI_TIMELINE_EVENT *)Elem1;
+    PLOKI_TIMELINE_EVENT b = *(PLOKI_TIMELINE_EVENT *)Elem2;
+    WCHAR bufA[64], bufB[64];
+    int cmp = 0;
+
+    switch (ctx->SortColumn)
+    {
+    case TL_COL_TIME:
+        cmp = (a->Timestamp.QuadPart < b->Timestamp.QuadPart) ? -1 : (a->Timestamp.QuadPart > b->Timestamp.QuadPart ? 1 : 0);
+        break;
+    case TL_COL_PID:
+        {
+            ULONG va = HandleToUlong(a->ProcessId);
+            ULONG vb = HandleToUlong(b->ProcessId);
+            cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+        }
+        break;
+    case TL_COL_PPID:
+        {
+            ULONG va = HandleToUlong(a->ParentProcessId);
+            ULONG vb = HandleToUlong(b->ParentProcessId);
+            cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+        }
+        break;
+    default:
+        cmp = _wcsicmp(
+            LokipTimelineColText(a, (ULONG)ctx->SortColumn, bufA, RTL_NUMBER_OF(bufA)),
+            LokipTimelineColText(b, (ULONG)ctx->SortColumn, bufB, RTL_NUMBER_OF(bufB))
+            );
+        break;
+    }
+
+    return ctx->SortDescending ? -cmp : cmp;
+}
+
+static VOID LokipTimelinePopulateList(
+    _In_ PLOKI_TIMELINE_DLG_CONTEXT Context
+    );
+
+static VOID LokipTimelineUpdateSortArrow(
+    _In_ PLOKI_TIMELINE_DLG_CONTEXT Context
+    )
+{
+    HWND header = ListView_GetHeader(Context->ListViewHandle);
+    int count;
+
+    if (!header)
+        return;
+
+    count = Header_GetItemCount(header);
+    for (int i = 0; i < count; i++)
+    {
+        HDITEMW hdi = { 0 };
+        hdi.mask = HDI_FORMAT;
+        if (Header_GetItem(header, i, &hdi))
+        {
+            hdi.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
+            if (i == Context->SortColumn)
+                hdi.fmt |= Context->SortDescending ? HDF_SORTDOWN : HDF_SORTUP;
+            Header_SetItem(header, i, &hdi);
+        }
+    }
+}
+
+static VOID LokipTimelineShowHeaderFilterMenu(
+    _In_ PLOKI_TIMELINE_DLG_CONTEXT Context,
+    _In_ LONG Column,
+    _In_ POINT ScreenPoint
+    )
+{
+    static CONST PCWSTR colPrefixes[] = { L"time:", L"event:", L"pid:", L"ppid:", L"process:", L"parent:", L"signer:", L"details:" };
+    HMENU menu;
+    PPH_LIST distinct;
+    int cmd;
+    WCHAR buf[64];
+
+    if (Column < 0 || Column >= RTL_NUMBER_OF(colPrefixes))
+        return;
+
+    menu = CreatePopupMenu();
+    if (!menu)
+        return;
+
+    AppendMenuW(menu, MF_STRING, 1, LOKI_STR(L"Sort Ascending (A -> Z)", L"Sắp xếp tăng dần (A -> Z)"));
+    AppendMenuW(menu, MF_STRING, 2, LOKI_STR(L"Sort Descending (Z -> A)", L"Sắp xếp giảm dần (Z -> A)"));
+    AppendMenuW(menu, MF_STRING, 3, LOKI_STR(L"Clear Column Filter", L"Xóa bộ lọc hiện tại"));
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+
+    distinct = PhCreateList(16);
+    PhAcquireQueuedLockShared(&LokiTimelineLock);
+    if (LokiTimelineList)
+    {
+        for (ULONG i = LokiTimelineList->Count; i > 0 && distinct->Count < 14; i--)
+        {
+            PLOKI_TIMELINE_EVENT ev = LokiTimelineList->Items[i - 1];
+            PCWSTR val = LokipTimelineColText(ev, (ULONG)Column, buf, RTL_NUMBER_OF(buf));
+            BOOLEAN dup = FALSE;
+
+            if (!val || !val[0] || wcscmp(val, L"-") == 0)
+                continue;
+            for (ULONG j = 0; j < distinct->Count; j++)
+            {
+                if (PhEqualString2(distinct->Items[j], val, TRUE))
+                {
+                    dup = TRUE;
+                    break;
+                }
+            }
+            if (!dup)
+                PhAddItemList(distinct, PhCreateString(val));
+        }
+    }
+    PhReleaseQueuedLockShared(&LokiTimelineLock);
+
+    for (ULONG i = 0; i < distinct->Count; i++)
+    {
+        PPH_STRING val = distinct->Items[i];
+        PPH_STRING label = PhFormatString(L"Filter: %.56s", val->Buffer);
+        AppendMenuW(menu, MF_STRING, 100 + i, label->Buffer);
+        PhDereferenceObject(label);
+    }
+
+    cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, ScreenPoint.x, ScreenPoint.y, 0, Context->WindowHandle, NULL);
+    DestroyMenu(menu);
+
+    if (cmd == 1 || cmd == 2)
+    {
+        Context->SortColumn = Column;
+        Context->SortDescending = (cmd == 2);
+        LokipTimelinePopulateList(Context);
+    }
+    else if (cmd == 3)
+    {
+        PhSetDialogItemText(Context->WindowHandle, IDC_TL_FILTER_TEXT, L"");
+        PhClearReference(&Context->FilterText);
+        LokipTimelinePopulateList(Context);
+    }
+    else if (cmd >= 100 && (ULONG)(cmd - 100) < distinct->Count)
+    {
+        PPH_STRING val = distinct->Items[cmd - 100];
+        PPH_STRING expr = PhFormatString(L"%s%s", colPrefixes[Column], val->Buffer);
+        PhSetDialogItemText(Context->WindowHandle, IDC_TL_FILTER_TEXT, expr->Buffer);
+        PhMoveReference(&Context->FilterText, expr);
+        LokipTimelinePopulateList(Context);
+    }
+
+    for (ULONG i = 0; i < distinct->Count; i++)
+        PhDereferenceObject(distinct->Items[i]);
+    PhDereferenceObject(distinct);
 }
 
 static VOID LokipTimelinePopulateList(
@@ -553,6 +808,9 @@ static VOID LokipTimelinePopulateList(
     }
     PhReleaseQueuedLockShared(&LokiTimelineLock);
 
+    if (allEvents->Count > 1)
+        qsort_s(allEvents->Items, allEvents->Count, sizeof(PVOID), LokipTimelineCompareEvents, Context);
+
     SendMessageW(Context->ListViewHandle, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(Context->ListViewHandle);
 
@@ -582,6 +840,7 @@ static VOID LokipTimelinePopulateList(
     }
 
     PhDereferenceObject(allEvents);
+    LokipTimelineUpdateSortArrow(Context);
     SendMessageW(Context->ListViewHandle, WM_SETREDRAW, TRUE, 0);
 
     {
@@ -721,6 +980,8 @@ static INT_PTR CALLBACK LokipTimelineDlgProc(
         context = PhAllocateZero(sizeof(LOKI_TIMELINE_DLG_CONTEXT));
         context->WindowHandle = WindowHandle;
         context->ParentWindowHandle = (HWND)lParam;
+        context->SortColumn = TL_COL_TIME;
+        context->SortDescending = TRUE;
         PhSetWindowContext(WindowHandle, PH_WINDOW_CONTEXT_DEFAULT, context);
     }
     else
@@ -896,10 +1157,40 @@ static INT_PTR CALLBACK LokipTimelineDlgProc(
             break;
         }
         break;
+    case WM_CONTEXTMENU:
+        {
+            HWND headerHwnd = ListView_GetHeader(context->ListViewHandle);
+            if (headerHwnd && (HWND)wParam == headerHwnd)
+            {
+                POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                POINT clientPt = pt;
+                HDHITTESTINFO hti = { 0 };
+                ScreenToClient(headerHwnd, &clientPt);
+                hti.pt = clientPt;
+                if ((int)SendMessageW(headerHwnd, HDM_HITTEST, 0, (LPARAM)&hti) >= 0 && hti.iItem >= 0)
+                {
+                    LokipTimelineShowHeaderFilterMenu(context, hti.iItem, pt);
+                    return TRUE;
+                }
+            }
+        }
+        break;
     case WM_NOTIFY:
         {
             LPNMHDR hdr = (LPNMHDR)lParam;
-            if (hdr->hwndFrom == context->ListViewHandle && hdr->code == LVN_ITEMCHANGED)
+            if (hdr->hwndFrom == context->ListViewHandle && hdr->code == LVN_COLUMNCLICK)
+            {
+                LPNMLISTVIEW nm = (LPNMLISTVIEW)lParam;
+                if (context->SortColumn == nm->iSubItem)
+                    context->SortDescending = !context->SortDescending;
+                else
+                {
+                    context->SortColumn = nm->iSubItem;
+                    context->SortDescending = (nm->iSubItem == TL_COL_TIME);
+                }
+                LokipTimelinePopulateList(context);
+            }
+            else if (hdr->hwndFrom == context->ListViewHandle && hdr->code == LVN_ITEMCHANGED)
             {
                 PLOKI_TIMELINE_EVENT ev = LokipTimelineGetSelected(context);
                 if (ev)

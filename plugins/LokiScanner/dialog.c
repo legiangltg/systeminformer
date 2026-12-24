@@ -36,6 +36,11 @@
 #define IDM_CTX_ISOLATE_NET 14
 #define IDM_CTX_REPORT 15
 #define IDM_CTX_TIMELINE 16
+#define IDM_CTX_SCAN_SINGLE 17
+#define IDM_CTX_CHECK_VT_API 18
+#define IDM_CTX_DUMP_FULL 19
+#define IDM_CTX_DUMP_RWX 20
+#define IDM_CTX_DFIR_BUNDLE 21
 
 typedef struct _LOKI_DIALOG_CONTEXT
 {
@@ -408,6 +413,95 @@ static VOID LokipUpdateHeaderAndStatus(
     PhClearReference(&statusText);
 }
 
+static PCWSTR LokipFindingColText(
+    _In_ PLOKI_FINDING Finding,
+    _In_ ULONG Col,
+    _Out_writes_(BufChars) PWSTR Buf,
+    _In_ SIZE_T BufChars
+    )
+{
+    Buf[0] = L'\0';
+    switch (Col)
+    {
+    case LOKI_COL_SEVERITY:
+        return Finding->Severity == LokiSeverityAlert ? L"ALERT" : L"WARNING";
+    case LOKI_COL_PID:
+        if (Finding->ProcessId)
+            PhPrintUInt32(Buf, HandleToUlong(Finding->ProcessId));
+        else
+            wcscpy_s(Buf, BufChars, L"-");
+        return Buf;
+    case LOKI_COL_PROCESS:
+        return PhGetStringOrEmpty(Finding->ProcessName);
+    case LOKI_COL_STATUS:
+        if (!Finding->ProcessId) return L"File/Host";
+        return LokipIsFindingProcessRunning(Finding) ? L"Running" : L"Terminated";
+    case LOKI_COL_SIGNER:
+        return PhGetStringOrEmpty(Finding->SignerText);
+    case LOKI_COL_RULE:
+        return PhGetStringOrEmpty(Finding->RuleSummary);
+    case LOKI_COL_PATH:
+        return PhGetStringOrEmpty(Finding->TargetPath);
+    default:
+        return L"";
+    }
+}
+
+static BOOLEAN LokipFindingTextContainsI(
+    _In_opt_ PCWSTR Haystack,
+    _In_ PCPH_STRINGREF Needle
+    )
+{
+    PH_STRINGREF hayRef;
+    if (!Haystack || !Haystack[0] || !Needle || Needle->Length == 0)
+        return FALSE;
+    PhInitializeStringRefLongHint(&hayRef, Haystack);
+    return PhFindStringInStringRef(&hayRef, (PPH_STRINGREF)Needle, TRUE) != SIZE_MAX;
+}
+
+static BOOLEAN LokipMatchesFilterToken(
+    _In_ PLOKI_FINDING Finding,
+    _In_ PCPH_STRINGREF Token
+    )
+{
+    WCHAR buf[32];
+    PH_STRINGREF prefix;
+    PH_STRINGREF value;
+
+    if (!Token || Token->Length == 0)
+        return TRUE;
+
+    if (PhSplitStringRefAtChar(Token, L':', &prefix, &value) && value.Length > 0)
+    {
+        LONG targetCol = -1;
+        if (PhEqualStringRef2(&prefix, L"severity", TRUE) || PhEqualStringRef2(&prefix, L"level", TRUE))
+            targetCol = LOKI_COL_SEVERITY;
+        else if (PhEqualStringRef2(&prefix, L"pid", TRUE))
+            targetCol = LOKI_COL_PID;
+        else if (PhEqualStringRef2(&prefix, L"process", TRUE) || PhEqualStringRef2(&prefix, L"proc", TRUE))
+            targetCol = LOKI_COL_PROCESS;
+        else if (PhEqualStringRef2(&prefix, L"status", TRUE))
+            targetCol = LOKI_COL_STATUS;
+        else if (PhEqualStringRef2(&prefix, L"signer", TRUE))
+            targetCol = LOKI_COL_SIGNER;
+        else if (PhEqualStringRef2(&prefix, L"rule", TRUE))
+            targetCol = LOKI_COL_RULE;
+        else if (PhEqualStringRef2(&prefix, L"path", TRUE))
+            targetCol = LOKI_COL_PATH;
+
+        if (targetCol >= 0)
+            return LokipFindingTextContainsI(LokipFindingColText(Finding, (ULONG)targetCol, buf, RTL_NUMBER_OF(buf)), &value);
+    }
+
+    PhPrintUInt32(buf, HandleToUlong(Finding->ProcessId));
+    return LokipFindingTextContainsI(buf, Token) ||
+        (Finding->ProcessName && PhFindStringInStringRef(&Finding->ProcessName->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX) ||
+        (Finding->SignerText && PhFindStringInStringRef(&Finding->SignerText->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX) ||
+        (Finding->RuleSummary && PhFindStringInStringRef(&Finding->RuleSummary->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX) ||
+        (Finding->TargetPath && PhFindStringInStringRef(&Finding->TargetPath->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX) ||
+        (Finding->Details && PhFindStringInStringRef(&Finding->Details->sr, (PPH_STRINGREF)Token, TRUE) != SIZE_MAX);
+}
+
 static BOOLEAN LokipMatchesFilter(
     _In_ PLOKI_DIALOG_CONTEXT Context,
     _In_ PLOKI_FINDING Finding
@@ -427,20 +521,26 @@ static BOOLEAN LokipMatchesFilter(
 
     if (!PhIsNullOrEmptyString(Context->FilterText))
     {
-        WCHAR pidBuf[32];
-        PH_STRINGREF pidRef;
+        PH_STRINGREF remaining = Context->FilterText->sr;
+        PH_STRINGREF token;
 
-        PhPrintUInt32(pidBuf, HandleToUlong(Finding->ProcessId));
-        PhInitializeStringRefLongHint(&pidRef, pidBuf);
-
-        if (PhFindStringInStringRef(&pidRef, &Context->FilterText->sr, TRUE) == SIZE_MAX &&
-            (!Finding->ProcessName || PhFindStringInStringRef(&Finding->ProcessName->sr, &Context->FilterText->sr, TRUE) == SIZE_MAX) &&
-            (!Finding->SignerText || PhFindStringInStringRef(&Finding->SignerText->sr, &Context->FilterText->sr, TRUE) == SIZE_MAX) &&
-            (!Finding->RuleSummary || PhFindStringInStringRef(&Finding->RuleSummary->sr, &Context->FilterText->sr, TRUE) == SIZE_MAX) &&
-            (!Finding->TargetPath || PhFindStringInStringRef(&Finding->TargetPath->sr, &Context->FilterText->sr, TRUE) == SIZE_MAX) &&
-            (!Finding->Details || PhFindStringInStringRef(&Finding->Details->sr, &Context->FilterText->sr, TRUE) == SIZE_MAX))
+        while (remaining.Length != 0)
         {
-            return FALSE;
+            PhSplitStringRefAtChar(&remaining, L' ', &token, &remaining);
+            if (token.Length == 0)
+                continue;
+
+            if (token.Buffer[0] == L'!' && token.Length > sizeof(WCHAR))
+            {
+                PH_STRINGREF neg = { token.Length - sizeof(WCHAR), token.Buffer + 1 };
+                if (LokipMatchesFilterToken(Finding, &neg))
+                    return FALSE;
+            }
+            else
+            {
+                if (!LokipMatchesFilterToken(Finding, &token))
+                    return FALSE;
+            }
         }
     }
 
@@ -566,6 +666,25 @@ static VOID LokipRefreshListViewFromFilter(
     }
 
     SendMessage(Context->ListViewHandle, WM_SETREDRAW, TRUE, 0);
+    {
+        HWND hdr = ListView_GetHeader(Context->ListViewHandle);
+        if (hdr)
+        {
+            int count = Header_GetItemCount(hdr);
+            for (int i = 0; i < count; i++)
+            {
+                HDITEMW hdi = { 0 };
+                hdi.mask = HDI_FORMAT;
+                if (Header_GetItem(hdr, i, &hdi))
+                {
+                    hdi.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
+                    if ((ULONG)i == Context->SortColumn)
+                        hdi.fmt |= Context->SortDescending ? HDF_SORTDOWN : HDF_SORTUP;
+                    Header_SetItem(hdr, i, &hdi);
+                }
+            }
+        }
+    }
     LokipUpdateDetailPane(Context);
     LokipUpdateActionButtons(Context);
     LokipUpdateHeaderAndStatus(Context);
@@ -826,6 +945,91 @@ static VOID LokipExportSelectedReport(
     PhClearReference(&win32Path);
 }
 
+typedef struct _LOKI_VT_API_WORK
+{
+    HWND NotifyWindow;
+    PPH_STRING Sha256;
+    PPH_STRING FileName;
+    PPH_STRING Summary;
+    PPH_STRING ErrorMessage;
+    BOOLEAN IsMalicious;
+} LOKI_VT_API_WORK, *PLOKI_VT_API_WORK;
+
+static NTSTATUS NTAPI LokipVtHashLookupWorker(
+    _In_ PVOID Parameter
+    )
+{
+    PLOKI_VT_API_WORK work = Parameter;
+    PH_AUTO_POOL autoPool;
+
+    PhInitializeAutoPool(&autoPool);
+    LokiVtLookupFileHash(work->Sha256->Buffer, &work->Summary, &work->IsMalicious, &work->ErrorMessage);
+    if (!PostMessageW(work->NotifyWindow, WM_LOKI_VT_HASH_DONE, 0, (LPARAM)work))
+    {
+        PhClearReference(&work->Sha256);
+        PhClearReference(&work->FileName);
+        PhClearReference(&work->Summary);
+        PhClearReference(&work->ErrorMessage);
+        PhFree(work);
+    }
+    PhDeleteAutoPool(&autoPool);
+    return STATUS_SUCCESS;
+}
+
+static VOID LokipCheckSelectedVirusTotalApi(
+    _In_ PLOKI_DIALOG_CONTEXT Context
+    )
+{
+    PLOKI_FINDING finding = LokipGetFocusedOrFirstSelectedFinding(Context);
+    PPH_STRING targetPath;
+    PPH_STRING sha256 = NULL;
+    PPH_STRING vtKey;
+    NTSTATUS status;
+    PLOKI_VT_API_WORK work;
+
+    if (!finding)
+        return;
+
+    vtKey = PhGetStringSetting(SETTING_NAME_VT_API_KEY);
+    if (PhIsNullOrEmptyString(vtKey))
+    {
+        PhClearReference(&vtKey);
+        PhShowInformation2(
+            Context->WindowHandle,
+            L"Loki Scanner - VirusTotal API",
+            L"%s",
+            LOKI_STR(L"Configure your VirusTotal API Key in Options first, or use \"Check on VirusTotal\" for browser lookup.",
+                     L"Vui lòng nhập VirusTotal API Key trong Tùy chọn trước, hoặc dùng \"Kiểm tra VirusTotal\" để mở trình duyệt.")
+            );
+        return;
+    }
+    PhClearReference(&vtKey);
+
+    targetPath = LokipResolveTargetFilePath(finding);
+    if (!targetPath)
+    {
+        PhShowInformation2(Context->WindowHandle, L"Loki Scanner", L"%s", L"No valid file path is available to hash.");
+        return;
+    }
+
+    status = LokiComputeFileSha256(targetPath->Buffer, &sha256);
+    if (!NT_SUCCESS(status) || PhIsNullOrEmptyString(sha256))
+    {
+        PhClearReference(&sha256);
+        PhDereferenceObject(targetPath);
+        PhShowError2(Context->WindowHandle, L"Loki Scanner", L"Unable to compute SHA-256 hash (0x%08lX).", status);
+        return;
+    }
+
+    work = PhAllocateZero(sizeof(LOKI_VT_API_WORK));
+    work->NotifyWindow = Context->WindowHandle;
+    work->Sha256 = sha256;
+    work->FileName = PhGetBaseName(targetPath);
+    PhDereferenceObject(targetPath);
+
+    PhCreateThread2(LokipVtHashLookupWorker, work);
+}
+
 static VOID LokipCheckSelectedVirusTotal(
     _In_ PLOKI_DIALOG_CONTEXT Context,
     _In_ BOOLEAN CopyHashOnly
@@ -991,20 +1195,12 @@ static VOID LokipQuarantineOrDeleteSelectedFile(
     }
     else
     {
-        PPH_STRING lokiPath = PhGetStringSetting(SETTING_NAME_LOKI_PATH);
-        PPH_STRING baseDir = !PhIsNullOrEmptyString(lokiPath) ? PhGetBaseDirectory(lokiPath) : PhGetBaseDirectory(targetPath);
-        PPH_STRING quarantineDir;
+        PPH_STRING quarantineDir = LokiGetQuarantineDirectory();
         PPH_STRING baseName;
         PPH_STRING destPath;
+        PPH_STRING sha256 = NULL;
 
-        PhClearReference(&lokiPath);
-
-        if (PhIsNullOrEmptyString(baseDir))
-            PhMoveReference(&baseDir, PhGetBaseDirectory(targetPath));
-
-        quarantineDir = PhConcatStringRefZ(&baseDir->sr, L"\\Quarantine");
-        PhCreateDirectoryWin32(&quarantineDir->sr);
-
+        LokiComputeFileSha256(targetPath->Buffer, &sha256);
         baseName = PhGetBaseName(targetPath);
         destPath = PhFormatString(L"%s\\%s.%lu.quarantine", quarantineDir->Buffer, baseName->Buffer, GetTickCount());
 
@@ -1019,15 +1215,23 @@ static VOID LokipQuarantineOrDeleteSelectedFile(
             status = PhMoveFileWin32(targetPath->Buffer, destPath->Buffer, TRUE);
 
             if (NT_SUCCESS(status))
+            {
+                LokiWriteQuarantineMeta(
+                    destPath->Buffer,
+                    targetPath->Buffer,
+                    finding->RuleSummary ? finding->RuleSummary->Buffer : NULL,
+                    sha256 ? sha256->Buffer : NULL
+                    );
                 PhShowInformation2(Context->WindowHandle, L"Loki Scanner", L"File quarantined to:\r\n%s", destPath->Buffer);
+            }
             else
                 PhShowError2(Context->WindowHandle, L"Loki Scanner", L"Unable to move file to Quarantine (0x%08lX). Terminate the process first.", status);
         }
 
+        PhClearReference(&sha256);
         PhDereferenceObject(destPath);
         PhDereferenceObject(baseName);
         PhDereferenceObject(quarantineDir);
-        PhClearReference(&baseDir);
     }
 
     PhDereferenceObject(targetPath);
@@ -1254,11 +1458,16 @@ static VOID LokipShowContextMenu(
     AppendMenuW(menu, MF_STRING | (primaryLive ? MF_ENABLED : MF_GRAYED), IDM_CTX_GOTO, LOKI_STR(L"Go to Process", L"Đi tới Tiến trình"));
     AppendMenuW(menu, MF_STRING | (primaryLive ? MF_ENABLED : MF_GRAYED), IDM_CTX_PROPERTIES, LOKI_STR(L"Process Properties...", L"Thuộc tính Tiến trình..."));
     AppendMenuW(menu, MF_STRING | (hasPath ? MF_ENABLED : MF_GRAYED), IDM_CTX_OPEN_LOCATION, LOKI_STR(L"Open File Location", L"Mở thư mục chứa file"));
-    AppendMenuW(menu, MF_STRING | (hasPath ? MF_ENABLED : MF_GRAYED), IDM_CTX_CHECK_VT, LOKI_STR(L"Check on VirusTotal (SHA-256)", L"Kiểm tra VirusTotal (SHA-256)"));
+    AppendMenuW(menu, MF_STRING | (hasPath ? MF_ENABLED : MF_GRAYED), IDM_CTX_SCAN_SINGLE, LOKI_STR(L"Scan Target Folder Only (Loki)", L"Quét riêng thư mục chứa file (Loki)"));
+    AppendMenuW(menu, MF_STRING | (hasPath ? MF_ENABLED : MF_GRAYED), IDM_CTX_CHECK_VT, LOKI_STR(L"Check on VirusTotal Web (SHA-256)", L"Mở VirusTotal Web (SHA-256)"));
+    AppendMenuW(menu, MF_STRING | (hasPath ? MF_ENABLED : MF_GRAYED), IDM_CTX_CHECK_VT_API, LOKI_STR(L"Check SHA-256 via VirusTotal API", L"Kiểm tra SHA-256 qua VirusTotal API"));
     AppendMenuW(menu, MF_STRING | (hasPath ? MF_ENABLED : MF_GRAYED), IDM_CTX_ISOLATE_NET, LOKI_STR(L"Isolate / Unblock Network (Windows Firewall)...", L"Cô lập / Gỡ chặn mạng (Windows Firewall)..."));
     AppendMenuW(menu, MF_STRING, IDM_CTX_REPORT, LOKI_STR(L"Export Incident Report (HTML)...", L"Xuất báo cáo sự cố (HTML)..."));
+    AppendMenuW(menu, MF_STRING, IDM_CTX_DFIR_BUNDLE, LOKI_STR(L"Export DFIR Evidence Bundle...", L"Xuất gói chứng cứ DFIR..."));
     AppendMenuW(menu, MF_STRING | (primary->ProcessId ? MF_ENABLED : MF_GRAYED), IDM_CTX_TIMELINE, LOKI_STR(L"View in Activity Timeline...", L"Xem trong Lịch sử hoạt động..."));
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING | (primaryLive ? MF_ENABLED : MF_GRAYED), IDM_CTX_DUMP_FULL, LOKI_STR(L"Dump Process Memory (Full Minidump)...", L"Dump bộ nhớ Tiến trình (Minidump)..."));
+    AppendMenuW(menu, MF_STRING | (primaryLive ? MF_ENABLED : MF_GRAYED), IDM_CTX_DUMP_RWX, LOKI_STR(L"Dump Private RWX / Shellcode Regions...", L"Dump vùng nhớ RWX / Shellcode..."));
     AppendMenuW(menu, MF_STRING | (anyLive ? MF_ENABLED : MF_GRAYED), IDM_CTX_SUSPEND, LOKI_STR(L"Suspend Process(es)...", L"Tạm dừng Tiến trình..."));
     AppendMenuW(menu, MF_STRING | (anyLive ? MF_ENABLED : MF_GRAYED), IDM_CTX_KILL, LOKI_STR(L"Kill Selected Process(es)...", L"Diệt Tiến trình đã chọn..."));
     AppendMenuW(menu, MF_STRING | (primaryLive ? MF_ENABLED : MF_GRAYED), IDM_CTX_KILL_TREE, LOKI_STR(L"Kill Process Tree...", L"Diệt cả cây Tiến trình..."));
@@ -1296,14 +1505,63 @@ static VOID LokipShowContextMenu(
     case IDM_CTX_OPEN_LOCATION:
         LokipOpenSelectedLocation(Context);
         break;
+    case IDM_CTX_SCAN_SINGLE:
+        {
+            PPH_STRING path = LokipResolveTargetFilePath(primary);
+            PPH_STRING dir = path ? PhGetBaseDirectory(path) : NULL;
+            PPH_STRING err = NULL;
+            PhClearReference(&path);
+            if (!PhIsNullOrEmptyString(dir))
+            {
+                if (!LokiStartSingleTargetScan(Context->WindowHandle, dir->Buffer, &err))
+                {
+                    if (err)
+                    {
+                        PhShowError2(Context->WindowHandle, L"Loki Scanner", L"%s", err->Buffer);
+                        PhDereferenceObject(err);
+                    }
+                }
+            }
+            PhClearReference(&dir);
+        }
+        break;
     case IDM_CTX_CHECK_VT:
         LokipCheckSelectedVirusTotal(Context, FALSE);
+        break;
+    case IDM_CTX_CHECK_VT_API:
+        LokipCheckSelectedVirusTotalApi(Context);
         break;
     case IDM_CTX_ISOLATE_NET:
         LokipIsolateSelectedNetwork(Context);
         break;
     case IDM_CTX_REPORT:
         LokipExportSelectedReport(Context);
+        break;
+    case IDM_CTX_DFIR_BUNDLE:
+        {
+            PPH_STRING path = LokipResolveTargetFilePath(primary);
+            PPH_STRING win32Path = path ? LokiNtPathToWin32Path(path) : NULL;
+            PhClearReference(&path);
+            LokiExportDfirBundleDialog(
+                Context->WindowHandle,
+                primary->ProcessId,
+                primary->ProcessName ? primary->ProcessName->Buffer : NULL,
+                win32Path ? win32Path->Buffer : NULL
+                );
+            PhClearReference(&win32Path);
+        }
+        break;
+    case IDM_CTX_DUMP_FULL:
+    case IDM_CTX_DUMP_RWX:
+        if (primary->ProcessId)
+        {
+            LokiDumpProcessMemoryDialog(
+                Context->WindowHandle,
+                primary->ProcessId,
+                primary->ProcessName ? primary->ProcessName->Buffer : L"process",
+                cmd == IDM_CTX_DUMP_RWX
+                );
+        }
         break;
     case IDM_CTX_TIMELINE:
         {
@@ -1410,6 +1668,7 @@ static VOID LokipApplyScannerLanguage(
     )
 {
     SetWindowTextW(WindowHandle, LOKI_STR(L"Loki Process, Memory & Threat Scanner", L"Loki Scanner - Quét tiến trình, Bộ nhớ & Phát hiện mối đe dọa"));
+    LokiApplyDialogText(WindowHandle, IDC_OPEN_SYSMON, L"Sysmon...", L"Sysmon...");
     LokiApplyDialogText(WindowHandle, IDC_OPEN_TIMELINE, L"Timeline...", L"Lịch sử...");
     LokiApplyDialogText(WindowHandle, IDC_OPEN_PERSISTENCE, L"Autoruns...", L"Tự chạy...");
     LokiApplyDialogText(WindowHandle, IDC_OPEN_NETINTEL, L"Net Intel...", L"Mạng Intel");
@@ -1434,6 +1693,9 @@ static VOID LokipApplyScannerLanguage(
     LokiApplyDialogText(WindowHandle, IDC_EXPORT_REPORT, L"Report...", L"Báo cáo...");
     LokiApplyDialogText(WindowHandle, IDC_ADD_SCAN_FOLDER, L"+ Scan Dir", L"+ Thư mục quét");
     LokiApplyDialogText(WindowHandle, IDC_ADD_EXCLUDE_FOLDER, L"+ Exclude", L"+ Loại trừ");
+    LokiApplyDialogText(WindowHandle, IDC_OPEN_QUARANTINE, L"Quarantine...", L"Cách ly...");
+    LokiApplyDialogText(WindowHandle, IDC_DFIR_BUNDLE, L"DFIR Bundle...", L"Gói DFIR...");
+    LokiApplyDialogText(WindowHandle, IDC_OPEN_DEFENSE, L"Audit...", L"Kiểm tra...");
     LokiApplyDialogText(WindowHandle, IDC_EXPORT_BUTTON, L"Export CSV...", L"Xuất CSV...");
     LokiApplyDialogText(WindowHandle, IDC_CLEAR_BUTTON, L"Clear", L"Xóa");
     LokiApplyDialogText(WindowHandle, IDC_OPTIONS_BUTTON, L"Options...", L"Tùy chọn...");
@@ -1508,6 +1770,7 @@ INT_PTR CALLBACK LokipScannerDlgProc(
             PhInitializeLayoutManager(&context->LayoutManager, WindowHandle);
             PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_LOKI_PATH_LABEL), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
             PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_ADMIN_WARNING), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
+            PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_OPEN_SYSMON), NULL, PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
             PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_OPEN_TIMELINE), NULL, PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
             PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_OPEN_PERSISTENCE), NULL, PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
             PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_OPEN_NETINTEL), NULL, PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
@@ -1529,6 +1792,9 @@ INT_PTR CALLBACK LokipScannerDlgProc(
             PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_EXPORT_REPORT), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_BOTTOM);
             PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_ADD_SCAN_FOLDER), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_BOTTOM);
             PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_ADD_EXCLUDE_FOLDER), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_BOTTOM);
+            PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_OPEN_QUARANTINE), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_BOTTOM);
+            PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_DFIR_BUNDLE), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_BOTTOM);
+            PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_OPEN_DEFENSE), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_BOTTOM);
             PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_EXPORT_BUTTON), NULL, PH_ANCHOR_RIGHT | PH_ANCHOR_BOTTOM);
             PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_CLEAR_BUTTON), NULL, PH_ANCHOR_RIGHT | PH_ANCHOR_BOTTOM);
             PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_OPTIONS_BUTTON), NULL, PH_ANCHOR_RIGHT | PH_ANCHOR_BOTTOM);
@@ -1664,6 +1930,39 @@ INT_PTR CALLBACK LokipScannerDlgProc(
                 PhShowInformation2(WindowHandle, L"Loki Signature Upgrader", L"%s", L"Signature update completed.");
         }
         break;
+    case WM_LOKI_VT_HASH_DONE:
+        {
+            PLOKI_VT_API_WORK work = (PLOKI_VT_API_WORK)lParam;
+            if (work)
+            {
+                if (work->ErrorMessage)
+                {
+                    PhShowError2(WindowHandle, L"VirusTotal API", L"%s\r\nSHA-256: %s",
+                        work->ErrorMessage->Buffer, work->Sha256 ? work->Sha256->Buffer : L"");
+                }
+                else if (work->IsMalicious)
+                {
+                    PhShowWarning2(WindowHandle, L"VirusTotal API", L"File: %s\r\nSHA-256: %s\r\nResult: %s",
+                        work->FileName ? work->FileName->Buffer : L"(file)",
+                        work->Sha256 ? work->Sha256->Buffer : L"",
+                        work->Summary ? work->Summary->Buffer : L"");
+                }
+                else
+                {
+                    PhShowInformation2(WindowHandle, L"VirusTotal API", L"File: %s\r\nSHA-256: %s\r\nResult: %s",
+                        work->FileName ? work->FileName->Buffer : L"(file)",
+                        work->Sha256 ? work->Sha256->Buffer : L"",
+                        work->Summary ? work->Summary->Buffer : L"");
+                }
+
+                PhClearReference(&work->Sha256);
+                PhClearReference(&work->FileName);
+                PhClearReference(&work->Summary);
+                PhClearReference(&work->ErrorMessage);
+                PhFree(work);
+            }
+        }
+        break;
     case WM_COMMAND:
         {
             switch (GET_WM_COMMAND_ID(wParam, lParam))
@@ -1671,6 +1970,9 @@ INT_PTR CALLBACK LokipScannerDlgProc(
             case IDCANCEL:
             case IDOK:
                 DestroyWindow(WindowHandle);
+                break;
+            case IDC_OPEN_SYSMON:
+                LokiSysmonShowDialog(WindowHandle, NULL);
                 break;
             case IDC_OPEN_TIMELINE:
                 LokiTimelineShowDialog(WindowHandle, NULL);
@@ -1732,6 +2034,27 @@ INT_PTR CALLBACK LokipScannerDlgProc(
             case IDC_ADD_EXCLUDE_FOLDER:
                 LokipBrowseAndAddFolderSetting(context, SETTING_NAME_EXCLUDE_FOLDERS);
                 break;
+            case IDC_OPEN_QUARANTINE:
+                LokiQuarantineShowDialog(WindowHandle);
+                break;
+            case IDC_DFIR_BUNDLE:
+                {
+                    PLOKI_FINDING primary = LokipGetFocusedOrFirstSelectedFinding(context);
+                    PPH_STRING path = primary ? LokipResolveTargetFilePath(primary) : NULL;
+                    PPH_STRING win32Path = path ? LokiNtPathToWin32Path(path) : NULL;
+                    PhClearReference(&path);
+                    LokiExportDfirBundleDialog(
+                        WindowHandle,
+                        primary ? primary->ProcessId : NULL,
+                        primary && primary->ProcessName ? primary->ProcessName->Buffer : NULL,
+                        win32Path ? win32Path->Buffer : NULL
+                        );
+                    PhClearReference(&win32Path);
+                }
+                break;
+            case IDC_OPEN_DEFENSE:
+                LokiDefenseShowDialog(WindowHandle, NULL);
+                break;
             case IDC_EXPORT_BUTTON:
                 LokipExportFindings(context);
                 break;
@@ -1762,6 +2085,110 @@ INT_PTR CALLBACK LokipScannerDlgProc(
                     LokipRefreshListViewFromFilter(context);
                 }
                 break;
+            }
+        }
+        break;
+    case WM_CONTEXTMENU:
+        {
+            HWND headerHwnd = ListView_GetHeader(context->ListViewHandle);
+            if (headerHwnd && (HWND)wParam == headerHwnd)
+            {
+                static CONST PCWSTR colPrefixes[] = { L"level:", L"pid:", L"process:", L"status:", L"signer:", L"rule:", L"path:" };
+                POINT screenPt;
+                POINT clientPt;
+                HDHITTESTINFO hti = { 0 };
+                int col;
+
+                screenPt.x = GET_X_LPARAM(lParam);
+                screenPt.y = GET_Y_LPARAM(lParam);
+                if (screenPt.x == -1 && screenPt.y == -1)
+                    GetCursorPos(&screenPt);
+
+                clientPt = screenPt;
+                ScreenToClient(headerHwnd, &clientPt);
+                hti.pt = clientPt;
+                col = (int)SendMessageW(headerHwnd, HDM_HITTEST, 0, (LPARAM)&hti);
+                if (col >= 0 && col < (int)RTL_NUMBER_OF(colPrefixes))
+                {
+                    PPH_LIST vals = PhCreateList(16);
+                    PPH_EMENU menu = PhCreateEMenu();
+                    PPH_EMENU_ITEM picked;
+
+                    if (context->AllFindings)
+                    {
+                        for (ULONG i = 0; i < context->AllFindings->Count && vals->Count < 15; i++)
+                        {
+                            WCHAR buf[32];
+                            PCWSTR v = LokipFindingColText(context->AllFindings->Items[i], (ULONG)col, buf, RTL_NUMBER_OF(buf));
+                            BOOLEAN dup = FALSE;
+                            if (!v || !v[0] || wcscmp(v, L"-") == 0)
+                                continue;
+                            for (ULONG j = 0; j < vals->Count; j++)
+                            {
+                                if (PhEqualString2(vals->Items[j], v, TRUE))
+                                {
+                                    dup = TRUE;
+                                    break;
+                                }
+                            }
+                            if (!dup)
+                                PhAddItemList(vals, PhCreateString(v));
+                        }
+                    }
+
+                    PhInsertEMenuItem(menu, PhCreateEMenuItem(0, 1, LOKI_STR(L"Filter by this column...", L"Lọc theo cột này..."), NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, PhCreateEMenuItem(0, 2, LOKI_STR(L"Sort Ascending", L"Sắp xếp tăng dần"), NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, PhCreateEMenuItem(0, 3, LOKI_STR(L"Sort Descending", L"Sắp xếp giảm dần"), NULL, NULL), ULONG_MAX);
+                    if (!PhIsNullOrEmptyString(context->FilterText))
+                        PhInsertEMenuItem(menu, PhCreateEMenuItem(0, 4, LOKI_STR(L"Clear Filter", L"Xóa bộ lọc"), NULL, NULL), ULONG_MAX);
+
+                    if (vals->Count > 0)
+                    {
+                        PhInsertEMenuItem(menu, PhCreateEMenuSeparator(), ULONG_MAX);
+                        for (ULONG i = 0; i < vals->Count; i++)
+                        {
+                            PPH_STRING v = vals->Items[i];
+                            PhInsertEMenuItem(menu, PhCreateEMenuItem(0, 100 + i, v->Buffer, NULL, NULL), ULONG_MAX);
+                        }
+                    }
+
+                    picked = PhShowEMenu(menu, WindowHandle, PH_EMENU_SHOW_LEFTRIGHT, PH_ALIGN_LEFT | PH_ALIGN_TOP, screenPt.x, screenPt.y);
+                    if (picked)
+                    {
+                        if (picked->Id == 1)
+                        {
+                            PhSetDialogItemText(WindowHandle, IDC_FILTER_TEXT, colPrefixes[col]);
+                            SetFocus(GetDlgItem(WindowHandle, IDC_FILTER_TEXT));
+                            SendDlgItemMessageW(WindowHandle, IDC_FILTER_TEXT, EM_SETSEL, (WPARAM)wcslen(colPrefixes[col]), (LPARAM)wcslen(colPrefixes[col]));
+                        }
+                        else if (picked->Id == 2 || picked->Id == 3)
+                        {
+                            context->SortColumn = (ULONG)col;
+                            context->SortDescending = (picked->Id == 3);
+                            LokipRefreshListViewFromFilter(context);
+                        }
+                        else if (picked->Id == 4)
+                        {
+                            PhSetDialogItemText(WindowHandle, IDC_FILTER_TEXT, L"");
+                            PhClearReference(&context->FilterText);
+                            LokipRefreshListViewFromFilter(context);
+                        }
+                        else if (picked->Id >= 100 && picked->Id < 100 + vals->Count)
+                        {
+                            PPH_STRING v = vals->Items[picked->Id - 100];
+                            PPH_STRING q = PhFormatString(L"%s%s", colPrefixes[col], v->Buffer);
+                            PhMoveReference(&context->FilterText, q);
+                            PhSetDialogItemText(WindowHandle, IDC_FILTER_TEXT, q->Buffer);
+                            LokipRefreshListViewFromFilter(context);
+                        }
+                    }
+
+                    PhDestroyEMenu(menu);
+                    for (ULONG i = 0; i < vals->Count; i++)
+                        PhDereferenceObject(vals->Items[i]);
+                    PhDereferenceObject(vals);
+                }
+                return TRUE;
             }
         }
         break;

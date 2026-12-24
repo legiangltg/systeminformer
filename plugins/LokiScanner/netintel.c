@@ -78,6 +78,9 @@ typedef struct _LOKI_NETINTEL_DLG_CTX
     HWND ListViewHandle;
     PH_LAYOUT_MANAGER LayoutManager;
     PPH_STRING CurrentIp;
+    PPH_STRING FilterText;
+    LONG SortColumn;
+    BOOLEAN SortDescending;
 } LOKI_NETINTEL_DLG_CTX, *PLOKI_NETINTEL_DLG_CTX;
 
 static PH_QUEUED_LOCK LokiSmartLock = PH_QUEUED_LOCK_INIT;
@@ -95,6 +98,16 @@ static BOOLEAN LokiIntelStopping = FALSE;
 static HWND LokiNetIntelDialogHandle = NULL;
 static HANDLE LokiNetIntelThreadHandle = NULL;
 static PH_EVENT LokiNetIntelInitEvent = PH_EVENT_INIT;
+
+typedef struct _LOKI_VT_HASH_CACHE
+{
+    PPH_STRING HashLower;
+    PPH_STRING SummaryText;
+    BOOLEAN IsMalicious;
+} LOKI_VT_HASH_CACHE, *PLOKI_VT_HASH_CACHE;
+
+static PH_QUEUED_LOCK LokiVtHashLock = PH_QUEUED_LOCK_INIT;
+static PPH_LIST LokiVtHashList = NULL;
 
 static VOID LokipFreeStringList(
     _Inout_ PPH_LIST *List
@@ -964,6 +977,92 @@ static PPH_STRING LokipGetIpDetailText(
     return txt;
 }
 
+static BOOLEAN LokipNetTextContainsI(
+    _In_opt_ PCWSTR Haystack,
+    _In_ PCPH_STRINGREF Needle
+    )
+{
+    PH_STRINGREF hayRef;
+    if (!Haystack || !Haystack[0] || !Needle || Needle->Length == 0)
+        return FALSE;
+    PhInitializeStringRefLongHint(&hayRef, Haystack);
+    return PhFindStringInStringRef(&hayRef, (PPH_STRINGREF)Needle, TRUE) != SIZE_MAX;
+}
+
+static BOOLEAN LokipNetIntelRowMatchesToken(
+    _In_ PCWSTR PidText,
+    _In_opt_ PCWSTR ProcName,
+    _In_ PCWSTR RemoteIp,
+    _In_ PCWSTR PortText,
+    _In_ PCWSTR IntelText,
+    _In_ PCPH_STRINGREF Token
+    )
+{
+    PH_STRINGREF prefix;
+    PH_STRINGREF value;
+
+    if (!Token || Token->Length == 0)
+        return TRUE;
+
+    if (PhSplitStringRefAtChar(Token, L':', &prefix, &value) && value.Length > 0)
+    {
+        if (PhEqualStringRef2(&prefix, L"pid", TRUE))
+            return LokipNetTextContainsI(PidText, &value);
+        if (PhEqualStringRef2(&prefix, L"process", TRUE) || PhEqualStringRef2(&prefix, L"proc", TRUE))
+            return LokipNetTextContainsI(ProcName, &value);
+        if (PhEqualStringRef2(&prefix, L"ip", TRUE) || PhEqualStringRef2(&prefix, L"remote", TRUE))
+            return LokipNetTextContainsI(RemoteIp, &value);
+        if (PhEqualStringRef2(&prefix, L"port", TRUE))
+            return LokipNetTextContainsI(PortText, &value);
+        if (PhEqualStringRef2(&prefix, L"intel", TRUE) || PhEqualStringRef2(&prefix, L"geoip", TRUE) || PhEqualStringRef2(&prefix, L"asn", TRUE))
+            return LokipNetTextContainsI(IntelText, &value);
+    }
+
+    return LokipNetTextContainsI(PidText, Token) ||
+        LokipNetTextContainsI(ProcName, Token) ||
+        LokipNetTextContainsI(RemoteIp, Token) ||
+        LokipNetTextContainsI(PortText, Token) ||
+        LokipNetTextContainsI(IntelText, Token);
+}
+
+static BOOLEAN LokipNetIntelRowMatchesFilter(
+    _In_opt_ PPH_STRING FilterText,
+    _In_ PCWSTR PidText,
+    _In_opt_ PCWSTR ProcName,
+    _In_ PCWSTR RemoteIp,
+    _In_ PCWSTR PortText,
+    _In_ PCWSTR IntelText
+    )
+{
+    PH_STRINGREF remaining;
+    PH_STRINGREF token;
+
+    if (PhIsNullOrEmptyString(FilterText))
+        return TRUE;
+
+    remaining = FilterText->sr;
+    while (remaining.Length != 0)
+    {
+        PhSplitStringRefAtChar(&remaining, L' ', &token, &remaining);
+        if (token.Length == 0)
+            continue;
+
+        if (token.Buffer[0] == L'!' && token.Length > sizeof(WCHAR))
+        {
+            PH_STRINGREF neg = { token.Length - sizeof(WCHAR), token.Buffer + 1 };
+            if (LokipNetIntelRowMatchesToken(PidText, ProcName, RemoteIp, PortText, IntelText, &neg))
+                return FALSE;
+        }
+        else
+        {
+            if (!LokipNetIntelRowMatchesToken(PidText, ProcName, RemoteIp, PortText, IntelText, &token))
+                return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
 static VOID LokipPopulateNetIntelConns(
     _In_ PLOKI_NETINTEL_DLG_CTX Context
     )
@@ -982,6 +1081,7 @@ static VOID LokipPopulateNetIntelConns(
             PPH_NETWORK_ITEM ni = items[i];
             WCHAR pidBuf[32];
             PPH_STRING intel = NULL;
+            PCWSTR intelText;
             INT idx;
 
             if (PhIsNullOrEmptyString(ni->RemoteAddressString))
@@ -991,12 +1091,26 @@ static VOID LokipPopulateNetIntelConns(
 
             LokiNetIntelGetSummaryForIp(ni->RemoteAddressString->Buffer, &intel, NULL);
             swprintf_s(pidBuf, RTL_NUMBER_OF(pidBuf), L"%lu", HandleToUlong(ni->ProcessId));
+            intelText = intel ? intel->Buffer : L"Resolving...";
+
+            if (!LokipNetIntelRowMatchesFilter(
+                Context->FilterText,
+                pidBuf,
+                PhGetStringOrEmpty(ni->ProcessName),
+                ni->RemoteAddressString->Buffer,
+                ni->RemotePortString,
+                intelText
+                ))
+            {
+                PhClearReference(&intel);
+                continue;
+            }
 
             idx = PhAddListViewItem(Context->ListViewHandle, MAXINT, pidBuf, PhCreateString(ni->RemoteAddressString->Buffer));
             PhSetListViewSubItem(Context->ListViewHandle, idx, NI_COL_PROCESS, PhGetStringOrEmpty(ni->ProcessName));
             PhSetListViewSubItem(Context->ListViewHandle, idx, NI_COL_REMOTE_IP, ni->RemoteAddressString->Buffer);
             PhSetListViewSubItem(Context->ListViewHandle, idx, NI_COL_PORT, ni->RemotePortString);
-            PhSetListViewSubItem(Context->ListViewHandle, idx, NI_COL_INTEL, intel ? intel->Buffer : L"Resolving...");
+            PhSetListViewSubItem(Context->ListViewHandle, idx, NI_COL_INTEL, intelText);
             PhClearReference(&intel);
         }
 
@@ -1078,7 +1192,65 @@ static VOID LokipNetIntelApplyLanguage(
     LokiApplyDialogText(WindowHandle, IDC_NI_STATUS,
         L"Select a connection below or enter a public IP to inspect GeoIP/ASN/VirusTotal/AbuseIPDB.",
         L"Chọn một kết nối bên dưới hoặc nhập IP công cộng để kiểm tra GeoIP/ASN/VirusTotal/AbuseIPDB.");
+    Edit_SetCueBannerText(GetDlgItem(WindowHandle, IDC_NI_FILTER_TEXT),
+        LOKI_STR(L"Filter PID, process, IP, port, intel (e.g. port:443 !microsoft)...", L"Lọc PID, tiến trình, IP, cổng, intel (vd: port:443 !microsoft)..."));
     LokiApplyDialogText(WindowHandle, IDOK, L"Close", L"Đóng");
+}
+
+static int CALLBACK LokipNetIntelCompareItems(
+    _In_ LPARAM ItemIndex1,
+    _In_ LPARAM ItemIndex2,
+    _In_ LPARAM ContextParam
+    )
+{
+    PLOKI_NETINTEL_DLG_CTX ctx = (PLOKI_NETINTEL_DLG_CTX)ContextParam;
+    WCHAR text1[260] = L"";
+    WCHAR text2[260] = L"";
+    int cmp;
+
+    ListView_GetItemText(ctx->ListViewHandle, (int)ItemIndex1, (int)ctx->SortColumn, text1, RTL_NUMBER_OF(text1));
+    ListView_GetItemText(ctx->ListViewHandle, (int)ItemIndex2, (int)ctx->SortColumn, text2, RTL_NUMBER_OF(text2));
+
+    if (ctx->SortColumn == NI_COL_PID || ctx->SortColumn == NI_COL_PORT)
+    {
+        ULONG v1 = (ULONG)_wtoi(text1);
+        ULONG v2 = (ULONG)_wtoi(text2);
+        cmp = (v1 < v2) ? -1 : (v1 > v2 ? 1 : 0);
+    }
+    else
+    {
+        cmp = _wcsicmp(text1, text2);
+    }
+
+    return ctx->SortDescending ? -cmp : cmp;
+}
+
+static VOID LokipNetIntelApplySort(
+    _In_ PLOKI_NETINTEL_DLG_CTX Context
+    )
+{
+    HWND header = ListView_GetHeader(Context->ListViewHandle);
+    int count;
+
+    if (Context->SortColumn >= 0)
+        ListView_SortItemsEx(Context->ListViewHandle, LokipNetIntelCompareItems, (LPARAM)Context);
+
+    if (!header)
+        return;
+
+    count = Header_GetItemCount(header);
+    for (int i = 0; i < count; i++)
+    {
+        HDITEMW hdi = { 0 };
+        hdi.mask = HDI_FORMAT;
+        if (Header_GetItem(header, i, &hdi))
+        {
+            hdi.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
+            if (i == Context->SortColumn)
+                hdi.fmt |= Context->SortDescending ? HDF_SORTDOWN : HDF_SORTUP;
+            Header_SetItem(header, i, &hdi);
+        }
+    }
 }
 
 static INT_PTR CALLBACK LokipNetIntelDlgProc(
@@ -1095,6 +1267,7 @@ static INT_PTR CALLBACK LokipNetIntelDlgProc(
         context = PhAllocateZero(sizeof(LOKI_NETINTEL_DLG_CTX));
         context->WindowHandle = WindowHandle;
         context->ParentWindowHandle = (HWND)lParam;
+        context->SortColumn = -1;
         PhSetWindowContext(WindowHandle, PH_WINDOW_CONTEXT_DEFAULT, context);
     }
     else
@@ -1123,6 +1296,7 @@ static INT_PTR CALLBACK LokipNetIntelDlgProc(
 
             PhInitializeLayoutManager(&context->LayoutManager, WindowHandle);
             PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_NI_REFRESH_CONNS), NULL, PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
+            PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_NI_FILTER_TEXT), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
             PhAddLayoutItem(&context->LayoutManager, context->ListViewHandle, NULL, PH_ANCHOR_ALL);
             PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_NI_DETAIL), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_RIGHT | PH_ANCHOR_BOTTOM);
             PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_NI_STATUS), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_RIGHT | PH_ANCHOR_BOTTOM);
@@ -1140,6 +1314,7 @@ static INT_PTR CALLBACK LokipNetIntelDlgProc(
             LokipClearNetIntelListParams(context->ListViewHandle);
             PhDeleteLayoutManager(&context->LayoutManager);
             PhClearReference(&context->CurrentIp);
+            PhClearReference(&context->FilterText);
             PhRemoveWindowContext(WindowHandle, PH_WINDOW_CONTEXT_DEFAULT);
             PhFree(context);
             PostQuitMessage(0);
@@ -1169,12 +1344,14 @@ static INT_PTR CALLBACK LokipNetIntelDlgProc(
             SetForegroundWindow(WindowHandle);
             LokipClearNetIntelListParams(context->ListViewHandle);
             LokipPopulateNetIntelConns(context);
+            LokipNetIntelApplySort(context);
         }
         break;
     case WM_LOKI_NETINTEL_UPDATED:
         {
             LokipClearNetIntelListParams(context->ListViewHandle);
             LokipPopulateNetIntelConns(context);
+            LokipNetIntelApplySort(context);
             if (!PhIsNullOrEmptyString(context->CurrentIp))
             {
                 PPH_STRING det = LokipGetIpDetailText(context->CurrentIp->Buffer);
@@ -1196,6 +1373,16 @@ static INT_PTR CALLBACK LokipNetIntelDlgProc(
         case IDC_NI_REFRESH_CONNS:
             LokipClearNetIntelListParams(context->ListViewHandle);
             LokipPopulateNetIntelConns(context);
+            LokipNetIntelApplySort(context);
+            break;
+        case IDC_NI_FILTER_TEXT:
+            if (GET_WM_COMMAND_CMD(wParam, lParam) == EN_CHANGE)
+            {
+                PhMoveReference(&context->FilterText, PhGetWindowText(GetDlgItem(WindowHandle, IDC_NI_FILTER_TEXT)));
+                LokipClearNetIntelListParams(context->ListViewHandle);
+                LokipPopulateNetIntelConns(context);
+                LokipNetIntelApplySort(context);
+            }
             break;
         case IDC_NI_LOOKUP:
             {
@@ -1268,10 +1455,111 @@ static INT_PTR CALLBACK LokipNetIntelDlgProc(
             break;
         }
         break;
+    case WM_CONTEXTMENU:
+        {
+            HWND headerHwnd = ListView_GetHeader(context->ListViewHandle);
+            if (headerHwnd && (HWND)wParam == headerHwnd)
+            {
+                POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                POINT clientPt = pt;
+                HDHITTESTINFO hti = { 0 };
+                ScreenToClient(headerHwnd, &clientPt);
+                hti.pt = clientPt;
+                if ((int)SendMessageW(headerHwnd, HDM_HITTEST, 0, (LPARAM)&hti) >= 0 && hti.iItem >= 0)
+                {
+                    static CONST PCWSTR colPrefixes[] = { L"pid:", L"process:", L"ip:", L"port:", L"intel:" };
+                    HMENU menu = CreatePopupMenu();
+                    if (menu)
+                    {
+                        PPH_LIST distinct = PhCreateList(16);
+                        int itemCount = ListView_GetItemCount(context->ListViewHandle);
+                        int cmd;
+
+                        AppendMenuW(menu, MF_STRING, 1, LOKI_STR(L"Sort Ascending (A -> Z)", L"Sắp xếp tăng dần (A -> Z)"));
+                        AppendMenuW(menu, MF_STRING, 2, LOKI_STR(L"Sort Descending (Z -> A)", L"Sắp xếp giảm dần (Z -> A)"));
+                        AppendMenuW(menu, MF_STRING, 3, LOKI_STR(L"Clear Column Filter", L"Xóa bộ lọc hiện tại"));
+                        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+
+                        for (int r = 0; r < itemCount && distinct->Count < 14; r++)
+                        {
+                            WCHAR val[128] = L"";
+                            BOOLEAN dup = FALSE;
+                            ListView_GetItemText(context->ListViewHandle, r, hti.iItem, val, RTL_NUMBER_OF(val));
+                            if (!val[0])
+                                continue;
+                            for (ULONG j = 0; j < distinct->Count; j++)
+                            {
+                                if (PhEqualString2(distinct->Items[j], val, TRUE))
+                                {
+                                    dup = TRUE;
+                                    break;
+                                }
+                            }
+                            if (!dup)
+                                PhAddItemList(distinct, PhCreateString(val));
+                        }
+
+                        for (ULONG i = 0; i < distinct->Count; i++)
+                        {
+                            PPH_STRING val = distinct->Items[i];
+                            PPH_STRING label = PhFormatString(L"Filter: %.56s", val->Buffer);
+                            AppendMenuW(menu, MF_STRING, 100 + i, label->Buffer);
+                            PhDereferenceObject(label);
+                        }
+
+                        cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, WindowHandle, NULL);
+                        DestroyMenu(menu);
+                        if (cmd == 1 || cmd == 2)
+                        {
+                            context->SortColumn = hti.iItem;
+                            context->SortDescending = (cmd == 2);
+                            LokipNetIntelApplySort(context);
+                        }
+                        else if (cmd == 3)
+                        {
+                            PhSetDialogItemText(WindowHandle, IDC_NI_FILTER_TEXT, L"");
+                            PhClearReference(&context->FilterText);
+                            LokipClearNetIntelListParams(context->ListViewHandle);
+                            LokipPopulateNetIntelConns(context);
+                            LokipNetIntelApplySort(context);
+                        }
+                        else if (cmd >= 100 && (ULONG)(cmd - 100) < distinct->Count &&
+                            hti.iItem >= 0 && hti.iItem < RTL_NUMBER_OF(colPrefixes))
+                        {
+                            PPH_STRING val = distinct->Items[cmd - 100];
+                            PPH_STRING expr = PhFormatString(L"%s%s", colPrefixes[hti.iItem], val->Buffer);
+                            PhSetDialogItemText(WindowHandle, IDC_NI_FILTER_TEXT, expr->Buffer);
+                            PhMoveReference(&context->FilterText, expr);
+                            LokipClearNetIntelListParams(context->ListViewHandle);
+                            LokipPopulateNetIntelConns(context);
+                            LokipNetIntelApplySort(context);
+                        }
+
+                        for (ULONG i = 0; i < distinct->Count; i++)
+                            PhDereferenceObject(distinct->Items[i]);
+                        PhDereferenceObject(distinct);
+                    }
+                    return TRUE;
+                }
+            }
+        }
+        break;
     case WM_NOTIFY:
         {
             LPNMHDR hdr = (LPNMHDR)lParam;
-            if (hdr->hwndFrom == context->ListViewHandle && hdr->code == LVN_ITEMCHANGED)
+            if (hdr->hwndFrom == context->ListViewHandle && hdr->code == LVN_COLUMNCLICK)
+            {
+                LPNMLISTVIEW nm = (LPNMLISTVIEW)lParam;
+                if (context->SortColumn == nm->iSubItem)
+                    context->SortDescending = !context->SortDescending;
+                else
+                {
+                    context->SortColumn = nm->iSubItem;
+                    context->SortDescending = FALSE;
+                }
+                LokipNetIntelApplySort(context);
+            }
+            else if (hdr->hwndFrom == context->ListViewHandle && hdr->code == LVN_ITEMCHANGED)
             {
                 LONG idx = PhFindListViewItemByFlags(context->ListViewHandle, INT_ERROR, LVNI_SELECTED | LVNI_FOCUSED);
                 PVOID param = NULL;
@@ -1340,6 +1628,196 @@ static NTSTATUS NTAPI LokipNetIntelDialogThread(
 
     PhDeleteAutoPool(&autoPool);
     return STATUS_SUCCESS;
+}
+
+BOOLEAN LokiVtGetCachedFileHashSummary(
+    _In_ PCWSTR HashHex,
+    _Out_ PPH_STRING *SummaryText,
+    _Out_opt_ PBOOLEAN IsMalicious
+    )
+{
+    BOOLEAN found = FALSE;
+
+    *SummaryText = NULL;
+    if (IsMalicious)
+        *IsMalicious = FALSE;
+
+    if (!HashHex || !HashHex[0])
+        return FALSE;
+
+    PhAcquireQueuedLockShared(&LokiVtHashLock);
+    if (LokiVtHashList)
+    {
+        for (ULONG i = 0; i < LokiVtHashList->Count; i++)
+        {
+            PLOKI_VT_HASH_CACHE c = LokiVtHashList->Items[i];
+            if (PhEqualString2(c->HashLower, HashHex, TRUE))
+            {
+                *SummaryText = PhReferenceObject(c->SummaryText);
+                if (IsMalicious)
+                    *IsMalicious = c->IsMalicious;
+                found = TRUE;
+                break;
+            }
+        }
+    }
+    PhReleaseQueuedLockShared(&LokiVtHashLock);
+
+    return found;
+}
+
+_Success_(return)
+BOOLEAN LokiVtLookupFileHash(
+    _In_ PCWSTR HashHex,
+    _Out_ PPH_STRING *SummaryText,
+    _Out_opt_ PBOOLEAN IsMalicious,
+    _Out_opt_ PPH_STRING *ErrorMessage
+    )
+{
+    PPH_STRING vtKey;
+    PPH_STRING path;
+    PPH_STRING hdr;
+    PPH_BYTES resp;
+    PPH_STRING summary = NULL;
+    BOOLEAN malicious = FALSE;
+
+    *SummaryText = NULL;
+    if (IsMalicious)
+        *IsMalicious = FALSE;
+    if (ErrorMessage)
+        *ErrorMessage = NULL;
+
+    if (!HashHex || !HashHex[0])
+    {
+        if (ErrorMessage)
+            *ErrorMessage = PhCreateString(L"Empty file hash.");
+        return FALSE;
+    }
+
+    if (LokiVtGetCachedFileHashSummary(HashHex, SummaryText, IsMalicious))
+        return TRUE;
+
+    vtKey = PhGetStringSetting(SETTING_NAME_VT_API_KEY);
+    if (PhIsNullOrEmptyString(vtKey))
+    {
+        PhClearReference(&vtKey);
+        if (ErrorMessage)
+            *ErrorMessage = PhCreateString(LOKI_STR(
+                L"VirusTotal API Key is not set in Options.",
+                L"Chưa cấu hình Khóa API VirusTotal trong Tùy chọn (Options)."
+                ));
+        return FALSE;
+    }
+
+    path = PhFormatString(L"/api/v3/files/%s", HashHex);
+    hdr = PhFormatString(L"x-apikey: %s\r\n", vtKey->Buffer);
+    resp = LokipHttpGetJsonSync(L"www.virustotal.com", PH_HTTP_DEFAULT_HTTPS_PORT, path->Buffer, TRUE, hdr->Buffer);
+    PhDereferenceObject(hdr);
+    PhDereferenceObject(path);
+    PhDereferenceObject(vtKey);
+
+    if (!resp || resp->Length == 0 || !resp->Buffer)
+    {
+        PhClearReference(&resp);
+        if (ErrorMessage)
+            *ErrorMessage = PhCreateString(LOKI_STR(
+                L"No response from VirusTotal API (check network or API key quota).",
+                L"Không nhận được phản hồi từ VirusTotal API (kiểm tra mạng hoặc giới hạn API key)."
+                ));
+        return FALSE;
+    }
+
+    {
+        PVOID root = NULL;
+        if (NT_SUCCESS(PhCreateJsonParser(&root, resp->Buffer)) && root)
+        {
+            PVOID errObj = PhGetJsonObject(root, "error");
+            if (errObj)
+            {
+                PPH_STRING codeStr = PhGetJsonValueAsString(errObj, "code");
+                if (codeStr && PhEqualString2(codeStr, L"NotFoundError", TRUE))
+                {
+                    summary = PhCreateString(L"VT: Not found (Unknown)");
+                }
+                else
+                {
+                    PPH_STRING msgStr = PhGetJsonValueAsString(errObj, "message");
+                    if (ErrorMessage)
+                        *ErrorMessage = msgStr ? PhReferenceObject(msgStr) : PhCreateString(L"VirusTotal API error.");
+                    PhClearReference(&msgStr);
+                }
+                PhClearReference(&codeStr);
+            }
+            else
+            {
+                PVOID dataObj = PhGetJsonObject(root, "data");
+                PVOID attrObj = dataObj ? PhGetJsonObject(dataObj, "attributes") : NULL;
+                PVOID statsObj = attrObj ? PhGetJsonObject(attrObj, "last_analysis_stats") : NULL;
+                if (statsObj)
+                {
+                    LONG mal = (LONG)PhGetJsonValueAsInt64(statsObj, "malicious");
+                    LONG susp = (LONG)PhGetJsonValueAsInt64(statsObj, "suspicious");
+                    LONG undet = (LONG)PhGetJsonValueAsInt64(statsObj, "undetected");
+                    LONG harm = (LONG)PhGetJsonValueAsInt64(statsObj, "harmless");
+                    LONG total = mal + susp + undet + harm;
+                    PVOID threatObj = PhGetJsonObject(attrObj, "popular_threat_classification");
+                    PPH_STRING threatLabel = threatObj ? PhGetJsonValueAsString(threatObj, "suggested_threat_label") : NULL;
+
+                    malicious = (mal > 0 || susp > 1);
+                    if (threatLabel && threatLabel->Length > 0)
+                        summary = PhFormatString(L"VT: %ld/%ld [%s]", mal, total, threatLabel->Buffer);
+                    else if (mal > 0)
+                        summary = PhFormatString(L"VT: %ld/%ld MALICIOUS", mal, total);
+                    else
+                        summary = PhFormatString(L"VT: %ld/%ld Clean", mal, total);
+
+                    PhClearReference(&threatLabel);
+                }
+            }
+            PhFreeJsonObject(root);
+        }
+    }
+
+    PhDereferenceObject(resp);
+
+    if (!summary)
+    {
+        if (ErrorMessage && !*ErrorMessage)
+            *ErrorMessage = PhCreateString(L"Unable to parse VirusTotal response.");
+        return FALSE;
+    }
+
+    PhAcquireQueuedLockExclusive(&LokiVtHashLock);
+    if (!LokiVtHashList)
+        LokiVtHashList = PhCreateList(32);
+    {
+        BOOLEAN exists = FALSE;
+        for (ULONG i = 0; i < LokiVtHashList->Count; i++)
+        {
+            PLOKI_VT_HASH_CACHE c = LokiVtHashList->Items[i];
+            if (PhEqualString2(c->HashLower, HashHex, TRUE))
+            {
+                PhMoveReference(&c->SummaryText, PhReferenceObject(summary));
+                c->IsMalicious = malicious;
+                exists = TRUE;
+                break;
+            }
+        }
+        if (!exists)
+        {
+            PLOKI_VT_HASH_CACHE entry = PhAllocateZero(sizeof(LOKI_VT_HASH_CACHE));
+            entry->HashLower = PhCreateString(HashHex);
+            entry->SummaryText = PhReferenceObject(summary);
+            entry->IsMalicious = malicious;
+            PhAddItemList(LokiVtHashList, entry);
+        }
+    }
+    PhReleaseQueuedLockExclusive(&LokiVtHashLock);
+
+    *SummaryText = summary;
+    if (IsMalicious)
+        *IsMalicious = malicious;
+    return TRUE;
 }
 
 VOID LokiNetIntelShowDialog(
